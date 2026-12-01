@@ -1,0 +1,177 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isAuthenticated() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.token.email in ['srkmalhotra92@gmail.com', 'rudrarock38@gmail.com'] ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      );
+    }
+
+    function isValidUserDoc(data, userId) {
+      return data.keys().hasAll(['id', 'name', 'role'])
+        && data.keys().hasOnly(['id', 'name', 'email', 'roll_number', 'role', 'mobile', 'status', 'created_at', 'updated_at', 'emailVerified'])
+        && data.id == userId
+        && isNonEmptyString(data.name, 120)
+        && data.role in ['student', 'admin'];
+    }
+
+    function isValidSubjectDoc(data, subjectId) {
+      return data.keys().hasAll(['id', 'name'])
+        && data.keys().hasOnly(['id', 'name', 'code', 'description', 'created_at'])
+        && data.id == subjectId
+        && isNonEmptyString(data.name, 120);
+    }
+
+    function isValidTopicDoc(data, topicId) {
+      return data.keys().hasAll(['id', 'subject_id', 'name'])
+        && data.keys().hasOnly(['id', 'subject_id', 'name', 'description', 'created_at'])
+        && data.id == topicId
+        && isValidId(data.subject_id)
+        && isNonEmptyString(data.name, 150);
+    }
+
+    function isValidAttemptDoc(data, attemptId) {
+      return data.keys().hasAll(['id', 'exam_id', 'student_id', 'status'])
+        && data.keys().hasOnly(['id', 'exam_id', 'student_id', 'start_time', 'end_time', 'status', 'tab_switches', 'remaining_seconds', 'synced_at'])
+        && data.id == attemptId
+        && isValidId(data.exam_id)
+        && isValidId(data.student_id)
+        && data.status in ['in_progress', 'completed', 'submitted', 'terminated'];
+    }
+
+    // ===============================================================
+    // Global Default-Deny Catch-All
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Non-sensitive connectivity check doc used on app boot
+    match /test/connection {
+      allow get: if true;
+      allow list, create, update, delete: if false;
+    }
+
+    // Users collection
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && (
+        (isOwner(userId)
+          && isValidUserDoc(request.resource.data, userId)
+          && request.resource.data.role == 'student'
+          && (!('emailVerified' in request.resource.data) || request.resource.data.emailVerified == request.auth.token.email_verified))
+        || (isAdmin() && isValidUserDoc(request.resource.data, userId))
+      );
+      allow update: if isValidId(userId) && (
+        (isOwner(userId)
+          && isValidUserDoc(request.resource.data, userId)
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'mobile', 'updated_at'])
+        )
+        || (isAdmin() && isValidUserDoc(request.resource.data, userId))
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Curriculum collections (authenticated read, admin write)
+    match /subjects/{subjectId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidId(subjectId) && isValidSubjectDoc(request.resource.data, subjectId);
+      allow delete: if isAdmin();
+    }
+
+    match /topics/{topicId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidId(topicId) && isValidTopicDoc(request.resource.data, topicId);
+      allow delete: if isAdmin();
+    }
+
+    // Question bank contains answer keys & solutions: Admin read/write only
+    match /questions/{questionId} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(questionId)
+        && request.resource.data.keys().hasAll(['id', 'question_en', 'correct_answer'])
+        && request.resource.data.id == questionId
+        && request.resource.data.correct_answer in ['A', 'B', 'C', 'D'];
+      allow delete: if isAdmin();
+    }
+
+    // Published CBT exams
+    match /exams/{examId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin()
+        && isValidId(examId)
+        && request.resource.data.keys().hasAll(['id', 'name', 'duration_minutes', 'total_questions'])
+        && request.resource.data.id == examId
+        && isNonEmptyString(request.resource.data.name, 200);
+      allow delete: if isAdmin();
+    }
+
+    // Live CBT attempts: owner or admin can read; owner can create/update own non-immutable fields
+    match /exam_attempts/{attemptId} {
+      allow read: if isAuthenticated() && (resource.data.student_id == request.auth.uid || isAdmin());
+      allow create: if isAuthenticated()
+        && isValidId(attemptId)
+        && isValidAttemptDoc(request.resource.data, attemptId)
+        && (request.resource.data.student_id == request.auth.uid || isAdmin())
+        && request.resource.data.status == 'in_progress';
+      allow update: if isAuthenticated()
+        && isValidId(attemptId)
+        && isValidAttemptDoc(request.resource.data, attemptId)
+        && (
+          (resource.data.student_id == request.auth.uid
+            && request.resource.data.student_id == resource.data.student_id
+            && request.resource.data.exam_id == resource.data.exam_id
+            && request.resource.data.id == resource.data.id)
+          || isAdmin()
+        );
+      allow delete: if isAdmin();
+    }
+
+    // Evaluated results: candidate reads own, only admin/server writes
+    match /results/{resultId} {
+      allow read: if isAuthenticated() && (resource.data.student_id == request.auth.uid || isAdmin());
+      allow create, update: if isAdmin()
+        && isValidId(resultId)
+        && request.resource.data.keys().hasAll(['id', 'attempt_id', 'exam_id', 'student_id', 'final_score'])
+        && request.resource.data.id == resultId;
+      allow delete: if isAdmin();
+    }
+
+    // Portal settings (authenticated read, admin write)
+    match /settings/{settingId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidId(settingId);
+      allow delete: if isAdmin();
+    }
+  }
+}

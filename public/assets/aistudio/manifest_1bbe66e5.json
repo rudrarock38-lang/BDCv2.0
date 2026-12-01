@@ -1,0 +1,11 @@
+{
+  "backupDir": "backups/phase1--.",
+  "createdAt": "2026-11-17T18:40:40.365Z",
+  "dbSha256": "ceaa5793e15a10ce50e2a6d1d658d37c2c9de91e34c0578abe608d8b453c914e",
+  "counts": {
+    "questions": 8,
+    "exams": 1,
+    "results": 2,
+    "snapshots": 16
+  }
+}

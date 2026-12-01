@@ -1,0 +1,6 @@
+{
+  "name": "Pariksha CBT - Begusarai Digital Center",
+  "description": "Computer Based Testing (CBT) Examination System, AI PYQ Ingestion, Bilingual Mock Tests & Gate Verification Portal for Begusarai Digital Center.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
