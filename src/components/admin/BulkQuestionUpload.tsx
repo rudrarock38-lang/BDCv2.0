@@ -1,10 +1,30 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { api } from '../../api/client';
-import { Exam, Subject } from '../../types';
-import { syncQuestionsAndExamToFirestore } from '../../lib/firestoreSync';
+import { Exam, Subject, QuestionFolder, QuestionFile } from '../../types';
+import {
+  syncQuestionsAndExamToFirestore,
+  syncVaultFolderToFirestore,
+  syncVaultFileToFirestore,
+  hydrateLocalDbFromFirestore,
+  syncAllLocalDataToFirestore,
+} from '../../lib/firestoreSync';
+import { useAuth } from '../../context/AuthContext';
 import { parseSpreadsheetFile, fileToCleanBase64 } from '../../lib/spreadsheetParser';
-import { resolveDiagramUrlsForBulkRows } from '../../lib/googleDrive';
-import { hasGoogleDriveToken } from '../../lib/googleAuth';
+import {
+  resolveDiagramUrlsForBulkRows,
+  hasEmbeddedDiagramsInRows,
+  formatDriveFolderPath,
+} from '../../lib/googleDrive';
+import {
+  hasGoogleDriveToken,
+  connectGoogleDrive,
+  switchGoogleDriveAccount,
+  disconnectGoogleDrive,
+  getGoogleDriveUserEmail,
+  subscribeGoogleAuth,
+} from '../../lib/googleAuth';
+import { DriveImageUploader } from '../common/DriveImageUploader';
+import { formatFirebaseError } from '../../lib/firebase';
 import { SafeImage } from '../common/SafeImage';
 import * as XLSX from 'xlsx';
 import {
@@ -35,12 +55,21 @@ import {
   Trash2,
   CheckSquare,
   Trophy,
-  PlusCircle
+  PlusCircle,
+  FolderOpen,
+  HardDrive,
+  RefreshCw,
+  FolderTree,
+  Calendar,
+  Clock,
 } from 'lucide-react';
 
 interface BulkQuestionUploadProps {
   onUploadComplete?: () => void;
   initialExamId?: string;
+  initialFolderId?: string;
+  initialFileId?: string;
+  onOpenVault?: (folderId?: string, fileId?: string) => void;
 }
 
 type LanguageMode = 'bilingual' | 'en' | 'hi';
@@ -60,6 +89,21 @@ interface SubjectBreakdownItem {
   existing_count: number;
   total_after: number;
 }
+
+const toDatetimeLocalInput = (iso?: string | null): string => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+const fromDatetimeLocalInput = (val: string): string | undefined => {
+  if (!val) return undefined;
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return undefined;
+  return d.toISOString();
+};
 
 // Smart bilingual text separator (splits English and Hindi simultaneously)
 function splitBilingualText(text: string): { en: string; hi: string } {
@@ -407,11 +451,17 @@ function parseChatGPTText(text: string, subjectPlans: SubjectPlan[] = []): any[]
 
 export const BulkQuestionUpload: React.FC<BulkQuestionUploadProps> = ({
   onUploadComplete,
-  initialExamId
+  initialExamId,
+  initialFolderId,
+  initialFileId,
+  onOpenVault
 }) => {
+  const { loginWithGoogle } = useAuth();
   const [exams, setExams] = useState<Exam[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [loadingInitial, setLoadingInitial] = useState(true);
+  const [syncingCloudRecovery, setSyncingCloudRecovery] = useState(false);
+  const [cloudRecoverySuccess, setCloudRecoverySuccess] = useState<string | null>(null);
 
   const [uploadMode, setUploadMode] = useState<UploadMode>('file');
   const [selectedExamId, setSelectedExamId] = useState<string>(initialExamId || '');
@@ -431,9 +481,21 @@ export const BulkQuestionUpload: React.FC<BulkQuestionUploadProps> = ({
   const [promptFormat, setPromptFormat] = useState<'list' | 'csv'>('list');
   const [copiedPrompt, setCopiedPrompt] = useState(false);
 
-  const [bulkSourceType, setBulkSourceType] = useState<'manual' | 'official_pyq' | 'ai_generated' | 'ai_variant'>('manual');
+  const [bulkSourceType, setBulkSourceType] = useState<'manual' | 'official_pyq' | 'ai_generated' | 'ai_variant'>('official_pyq');
   const [bulkSourceExam, setBulkSourceExam] = useState('');
   const [bulkSourceYear, setBulkSourceYear] = useState('');
+  const [bulkSourceDate, setBulkSourceDate] = useState('');
+  const [bulkSourceTier, setBulkSourceTier] = useState('');
+  const [bulkSourceShift, setBulkSourceShift] = useState('');
+
+  // Question Vault Filing State
+  const [vaultFolders, setVaultFolders] = useState<QuestionFolder[]>([]);
+  const [vaultFiles, setVaultFiles] = useState<QuestionFile[]>([]);
+  const [vaultFolderChoice, setVaultFolderChoice] = useState<string>(initialFolderId || 'auto');
+  const [vaultCustomFolderName, setVaultCustomFolderName] = useState<string>('');
+  const [vaultFileId, setVaultFileId] = useState<string>(initialFileId || '');
+  const [vaultFileName, setVaultFileName] = useState<string>('');
+  const [originalFilename, setOriginalFilename] = useState<string>('');
 
   const [validationResult, setValidationResult] = useState<{
     totalRows: number;
@@ -454,10 +516,20 @@ export const BulkQuestionUpload: React.FC<BulkQuestionUploadProps> = ({
     examTotalCount?: number;
     subjectName?: string;
     subjectBreakdown?: SubjectBreakdownItem[];
+    vaultFolder?: QuestionFolder | null;
+    vaultFile?: QuestionFile | null;
+    cloudSyncNote?: string | null;
   } | null>(null);
 
   const [generalError, setGeneralError] = useState<string | null>(null);
   const [driveSyncProgress, setDriveSyncProgress] = useState<string>('');
+  const [driveConnected, setDriveConnected] = useState<boolean>(hasGoogleDriveToken());
+  const [driveEmail, setDriveEmail] = useState<string | null>(getGoogleDriveUserEmail());
+  const [connectingDrive, setConnectingDrive] = useState(false);
+  const [switchingGmail, setSwitchingGmail] = useState(false);
+  const [aiDiagramOpenIdx, setAiDiagramOpenIdx] = useState<number | null>(null);
+  const [aiOptionDiagramOpenIdx, setAiOptionDiagramOpenIdx] = useState<number | null>(null);
+  const [previewDiagramOpenIdx, setPreviewDiagramOpenIdx] = useState<number | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [previewSubjectFilter, setPreviewSubjectFilter] = useState<string>('all');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -481,31 +553,162 @@ export const BulkQuestionUpload: React.FC<BulkQuestionUploadProps> = ({
     examCreated?: boolean;
     message: string;
     subjectBreakdown?: Record<string, number>;
+    vaultFolder?: QuestionFolder | null;
+    vaultFile?: QuestionFile | null;
+    cloudSyncNote?: string | null;
   } | null>(null);
 
-  // Exam Destination & Instant Creation State
+  // Exam Destination & Release Scheduling State (Defaults safely to Draft)
   const [destinationMode, setDestinationMode] = useState<'create_new_exam' | 'attach_existing_exam' | 'bank_only'>(
-    initialExamId ? 'attach_existing_exam' : 'create_new_exam'
+    initialExamId ? 'attach_existing_exam' : initialFileId || initialFolderId ? 'bank_only' : 'create_new_exam'
   );
   const [newExamName, setNewExamName] = useState('SSC / Railway Full Mock Assessment #1');
   const [newExamDuration, setNewExamDuration] = useState<number>(60);
   const [newExamNegativeMarks, setNewExamNegativeMarks] = useState<number>(0.25);
-  const [newExamStatus, setNewExamStatus] = useState<'live' | 'draft'>('live');
+  const [newExamTotalMarks, setNewExamTotalMarks] = useState<string>('');
+  const [newExamStatus, setNewExamStatus] = useState<'draft' | 'scheduled' | 'live'>('draft');
+  const [newExamStartDatetime, setNewExamStartDatetime] = useState<string>('');
+  const [newExamEndDatetime, setNewExamEndDatetime] = useState<string>('');
   const [newExamDescription] = useState('AI Organized Comprehensive Computer Based Test (CBT)');
+
+  // Vault / PYQ Paper Release & Marks Settings (when saving to Question Vault / PYQ Hub)
+  const [vaultTotalMarks, setVaultTotalMarks] = useState<string>('');
+  const [vaultPublishStatus, setVaultPublishStatus] = useState<'draft' | 'scheduled' | 'live'>('draft');
+  const [vaultStartDatetime, setVaultStartDatetime] = useState<string>('');
+  const [vaultEndDatetime, setVaultEndDatetime] = useState<string>('');
 
   useEffect(() => {
     loadPrerequisites();
+    const onCloudHydrated = () => {
+      void loadPrerequisites();
+    };
+    window.addEventListener('pariksha:cloud-hydrated', onCloudHydrated);
+    const unsubGoogle = subscribeGoogleAuth((connected, email) => {
+      setDriveConnected(connected);
+      setDriveEmail(email);
+    });
+    return () => {
+      window.removeEventListener('pariksha:cloud-hydrated', onCloudHydrated);
+      unsubGoogle();
+    };
   }, []);
+
+  const handleConnectGoogleAndBackup = async () => {
+    setSyncingCloudRecovery(true);
+    setGeneralError(null);
+    setCloudRecoverySuccess(null);
+    try {
+      await loginWithGoogle('admin');
+      await hydrateLocalDbFromFirestore({ force: true }).catch(() => null);
+      const res = await syncAllLocalDataToFirestore();
+      if (res.synced) {
+        setCloudRecoverySuccess(`Backed up ${res.totalDocs} records permanently to Firebase Cloud Firestore!`);
+        setImportSuccessInfo((prev) => (prev ? { ...prev, cloudSyncNote: null } : prev));
+        setAiSuccessInfo((prev) => (prev ? { ...prev, cloudSyncNote: null } : prev));
+        await loadPrerequisites();
+      } else {
+        setGeneralError(res.error || 'Could not complete Cloud Firestore backup.');
+      }
+    } catch (err: any) {
+      setGeneralError(formatFirebaseError(err));
+    } finally {
+      setSyncingCloudRecovery(false);
+    }
+  };
+
+  const resolveActiveExamName = (): string | undefined => {
+    if (destinationMode === 'create_new_exam' && newExamName.trim()) {
+      return newExamName.trim();
+    }
+    if (destinationMode === 'attach_existing_exam') {
+      const ex = exams.find((e) => e.id === selectedExamId);
+      if (ex?.name) return ex.name;
+    }
+    if (bulkSourceExam.trim()) return bulkSourceExam.trim();
+    return undefined;
+  };
+
+  const handleConnectDriveGmail = async () => {
+    setGeneralError(null);
+    setConnectingDrive(true);
+    try {
+      await connectGoogleDrive();
+    } catch (err: any) {
+      setGeneralError(formatFirebaseError(err));
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
+  const handleSwitchDriveGmail = async () => {
+    setGeneralError(null);
+    setSwitchingGmail(true);
+    try {
+      await switchGoogleDriveAccount();
+    } catch (err: any) {
+      setGeneralError(formatFirebaseError(err));
+    } finally {
+      setSwitchingGmail(false);
+    }
+  };
+
+  const handleDisconnectDriveGmail = async () => {
+    await disconnectGoogleDrive();
+  };
 
   const loadPrerequisites = async () => {
     setLoadingInitial(true);
     try {
-      const [allExams, allSubjects] = await Promise.all([
+      const [allExams, allSubjects, folderList, fileList] = await Promise.all([
         api.getExams({ role: 'admin' }),
-        api.getSubjects()
+        api.getSubjects(),
+        api.getVaultFolders().catch(() => []),
+        api.getVaultFiles().catch(() => []),
       ]);
       setExams(allExams);
       setSubjects(allSubjects);
+      setVaultFolders(Array.isArray(folderList) ? folderList : []);
+      setVaultFiles(Array.isArray(fileList) ? fileList : []);
+
+      if (initialFileId && Array.isArray(fileList)) {
+        const targetFile = fileList.find((f: QuestionFile) => f.id === initialFileId);
+        if (targetFile) {
+          setVaultFileId(targetFile.id);
+          setVaultFileName(targetFile.name);
+          setVaultFolderChoice(targetFile.folder_id);
+          if (targetFile.exam_name) setBulkSourceExam(targetFile.exam_name);
+          if (targetFile.pyq_year) setBulkSourceYear(String(targetFile.pyq_year));
+          if (targetFile.exam_date) setBulkSourceDate(targetFile.exam_date);
+          if (targetFile.tier) setBulkSourceTier(targetFile.tier);
+          if (targetFile.shift) setBulkSourceShift(targetFile.shift);
+          setVaultTotalMarks(targetFile.total_marks ? String(targetFile.total_marks) : '');
+          const effStatus: 'draft' | 'scheduled' | 'live' =
+            targetFile.publish_status === 'scheduled' || targetFile.publish_status === 'live' || targetFile.publish_status === 'draft'
+              ? targetFile.publish_status
+              : targetFile.is_published_to_students
+              ? 'live'
+              : 'draft';
+          setVaultPublishStatus(effStatus);
+          setVaultStartDatetime(toDatetimeLocalInput(targetFile.start_datetime));
+          setVaultEndDatetime(toDatetimeLocalInput(targetFile.end_datetime));
+          setNewExamName(targetFile.name);
+          if (targetFile.total_marks) setNewExamTotalMarks(String(targetFile.total_marks));
+          if (targetFile.published_exam_id) {
+            setSelectedExamId(targetFile.published_exam_id);
+            setDestinationMode('attach_existing_exam');
+          } else {
+            setDestinationMode('bank_only');
+          }
+        }
+      } else if (initialFolderId) {
+        setVaultFolderChoice(initialFolderId);
+        const targetFld = Array.isArray(folderList)
+          ? folderList.find((fld: QuestionFolder) => fld.id === initialFolderId)
+          : null;
+        if (targetFld && targetFld.folder_type === 'exam') {
+          setBulkSourceExam((prev) => prev || targetFld.name);
+        }
+      }
 
       const plans: SubjectPlan[] = allSubjects.map((s: any) => ({
         subjectId: s.id,
@@ -795,7 +998,8 @@ Rules:
 1. "correct_answer" must only be A, B, C, or D.
 2. "subject" must match the specified subject name for each question.
 3. Do not include A) or B) inside the option text itself.
-4. Include clear educational explanations.`;
+4. Include clear educational explanations.
+5. For diagram/image options, you may add optional columns: image_url, option_a_image_url, option_b_image_url, option_c_image_url, option_d_image_url (leave option text empty for image-only options).`;
     } else if (languageMode === 'en') {
       return `Please generate ${totalPlannedQuestions} multiple-choice questions in English with the following exact subject breakdown:
 ${list}
@@ -808,7 +1012,8 @@ Rules:
 1. "correct_answer" must only be A, B, C, or D.
 2. "subject" must match the specified subject name for each question.
 3. Do not include A) or B) inside the option text itself.
-4. Include clear educational explanations.`;
+4. Include clear educational explanations.
+5. For diagram/image options, you may add optional columns: image_url, option_a_image_url, option_b_image_url, option_c_image_url, option_d_image_url (leave option text empty for image-only options).`;
     } else {
       return `Please generate ${totalPlannedQuestions} bilingual (English + Hindi) multiple-choice questions with the following exact subject breakdown:
 ${list}
@@ -821,7 +1026,8 @@ Rules:
 1. "correct_answer" must only be A, B, C, or D.
 2. "subject" must match the specified subject name for each question.
 3. Do not include A) or B) inside the option text itself.
-4. Include clear educational explanations.`;
+4. Include clear educational explanations.
+5. For diagram/image options, you may add optional columns: image_url, option_a_image_url, option_b_image_url, option_c_image_url, option_d_image_url (leave option text empty for image-only options).`;
     }
   };
 
@@ -833,6 +1039,27 @@ Rules:
 
   const processSelectedFile = async (selectedFile: File) => {
     setFile(selectedFile);
+    setOriginalFilename(selectedFile.name);
+    if (!vaultFileId) {
+      const cleanedLabel = selectedFile.name
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[_]+/g, ' ')
+        .trim();
+      if (cleanedLabel) setVaultFileName(cleanedLabel);
+    }
+    const yearMatch = selectedFile.name.match(/\b(20\d{2}|199\d)\b/);
+    if (yearMatch && !bulkSourceYear) {
+      setBulkSourceYear(yearMatch[1]);
+    }
+    if (!bulkSourceExam && /\b(ssc|cgl|chsl|mts|cpo|gd|rrb|ntpc|ibps|sbi|upsc|bpsc|police)\b/i.test(selectedFile.name)) {
+      const cleanedExam = selectedFile.name
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[_-]+/g, ' ')
+        .replace(/\b(bdc|questions|bilingual|set|paper|csv)\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleanedExam) setBulkSourceExam(cleanedExam.slice(0, 60));
+    }
     setGeneralError(null);
     setValidationResult(null);
     setImportSuccessInfo(null);
@@ -1017,6 +1244,9 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
         source_type: bulkSourceType,
         source_exam: bulkSourceExam.trim() || undefined,
         source_year: bulkSourceYear.trim() || undefined,
+        exam_date: bulkSourceDate.trim() || undefined,
+        tier: bulkSourceTier.trim() || undefined,
+        shift: bulkSourceShift.trim() || undefined,
         attach_existing: destinationMode !== 'bank_only',
       });
       setValidationResult(res);
@@ -1029,14 +1259,28 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
 
   const handleConfirmImport = async () => {
     if (!parsedRows.length) return;
+    if (destinationMode === 'create_new_exam' && newExamStatus === 'scheduled' && !newExamStartDatetime) {
+      setGeneralError('Please choose a Publish Date & Time when scheduling a new mock test.');
+      return;
+    }
+    if (destinationMode === 'bank_only' && vaultPublishStatus === 'scheduled' && !vaultStartDatetime) {
+      setGeneralError('Please choose a Publish Date & Time when scheduling this PYQ paper.');
+      return;
+    }
     setImporting(true);
     setGeneralError(null);
     setDriveSyncProgress('');
     try {
       let rowsForUpload = parsedRows;
-      if (hasGoogleDriveToken()) {
-        const driveRes = await resolveDiagramUrlsForBulkRows(parsedRows, (done, total) => {
-          setDriveSyncProgress(`Uploading question diagrams to Google Drive (${done}/${total})...`);
+      if (hasGoogleDriveToken() || hasEmbeddedDiagramsInRows(parsedRows)) {
+        const defaultSubName = subjects.find((s) => s.id === selectedSubjectId)?.name;
+        const driveRes = await resolveDiagramUrlsForBulkRows(parsedRows, {
+          examName: resolveActiveExamName(),
+          resolveSubjectName: (row) => row.subject_name || row.subjectName || row.subject || defaultSubName,
+          autoConnect: true,
+          onProgress: (done, total) => {
+            setDriveSyncProgress(`Uploading question diagrams to Google Drive (${done}/${total})...`);
+          },
         });
         rowsForUpload = driveRes.rows;
         setParsedRows(driveRes.rows);
@@ -1047,23 +1291,61 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
       let createdExamName = '';
 
       let createdExamObj: any = null;
+      const computedNewExamMarks =
+        Number(newExamTotalMarks) > 0
+          ? Number(newExamTotalMarks)
+          : rowsForUpload.reduce((acc, r) => acc + (Number(r.marks) || 1), 0);
+
       if (destinationMode === 'create_new_exam') {
         const finalName = newExamName.trim() || 'New Mock Test Assessment';
-        const totalMarks = rowsForUpload.reduce((acc, r) => acc + (Number(r.marks) || 1), 0);
         const createdExam = await api.createExam({
           name: finalName,
           duration_minutes: newExamDuration || 60,
           negative_marks: newExamNegativeMarks,
           status: newExamStatus,
+          start_datetime: fromDatetimeLocalInput(newExamStartDatetime),
+          end_datetime: fromDatetimeLocalInput(newExamEndDatetime),
           description: newExamDescription || 'Computer Based Test Assessment',
           subject_id: selectedSubjectId || undefined,
           total_questions: rowsForUpload.length,
-          total_marks: totalMarks
+          total_marks: computedNewExamMarks,
         });
         effectiveExamId = createdExam.id;
         createdExamName = finalName;
         createdExamObj = createdExam;
       }
+
+      const resolvedFolderId =
+        vaultFolderChoice !== 'auto' && vaultFolderChoice !== '__new__' ? vaultFolderChoice : undefined;
+      const resolvedFolderName =
+        vaultFolderChoice === '__new__' && vaultCustomFolderName.trim()
+          ? vaultCustomFolderName.trim()
+          : undefined;
+
+      const effectiveTotalMarks =
+        destinationMode === 'create_new_exam'
+          ? computedNewExamMarks
+          : destinationMode === 'bank_only' && Number(vaultTotalMarks) > 0
+          ? Number(vaultTotalMarks)
+          : undefined;
+      const effectivePublishStatus =
+        destinationMode === 'create_new_exam'
+          ? newExamStatus
+          : destinationMode === 'bank_only'
+          ? vaultPublishStatus
+          : undefined;
+      const effectiveStartDatetime =
+        destinationMode === 'create_new_exam'
+          ? fromDatetimeLocalInput(newExamStartDatetime)
+          : destinationMode === 'bank_only'
+          ? fromDatetimeLocalInput(vaultStartDatetime)
+          : undefined;
+      const effectiveEndDatetime =
+        destinationMode === 'create_new_exam'
+          ? fromDatetimeLocalInput(newExamEndDatetime)
+          : destinationMode === 'bank_only'
+          ? fromDatetimeLocalInput(vaultEndDatetime)
+          : undefined;
 
       const res = await api.bulkUploadQuestions(rowsForUpload, true, {
         exam_id: effectiveExamId,
@@ -1072,18 +1354,38 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
         source_type: bulkSourceType,
         source_exam: bulkSourceExam.trim() || undefined,
         source_year: bulkSourceYear.trim() || undefined,
+        exam_date: bulkSourceDate.trim() || undefined,
+        tier: bulkSourceTier.trim() || undefined,
+        shift: bulkSourceShift.trim() || undefined,
         attach_existing: destinationMode !== 'bank_only',
+        folder_id: resolvedFolderId,
+        folder_name: resolvedFolderName,
+        file_id: vaultFileId || undefined,
+        file_name: vaultFileName.trim() || undefined,
+        original_filename: originalFilename || file?.name || undefined,
+        total_marks: effectiveTotalMarks,
+        publish_status: effectivePublishStatus,
+        start_datetime: effectiveStartDatetime,
+        end_datetime: effectiveEndDatetime,
       });
 
-      await syncQuestionsAndExamToFirestore({
-        exam: res.exam || createdExamObj,
+      const resolvedExamForSync = res.exam || createdExamObj;
+      const fbSync = await syncQuestionsAndExamToFirestore({
+        exam: resolvedExamForSync,
         questions: res.questions || [],
-        questionIds: res.imported_question_ids,
+        questionIds: resolvedExamForSync?.question_ids || res.imported_question_ids,
       });
+      if (res.vault_folder) await syncVaultFolderToFirestore(res.vault_folder);
+      const fileSync = res.vault_file
+        ? await syncVaultFileToFirestore(res.vault_file, res.vault_question_ids)
+        : null;
 
       const chosenExam = exams.find((e) => e.id === selectedExamId);
       const chosenSub = subjects.find((s) => s.id === selectedSubjectId);
+      const authSkipped = Boolean(fbSync.skippedAuth || fileSync?.skippedAuth);
+      const syncErr = fbSync.error || fileSync?.error;
 
+      setCloudRecoverySuccess(null);
       setImportSuccessInfo({
         count: res.importedCount || 0,
         skippedDuplicates: res.skippedDuplicatesCount || 0,
@@ -1091,15 +1393,26 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
         examName: createdExamName || chosenExam?.name,
         examTotalCount: res.exam_question_count,
         subjectName: chosenSub?.name,
-        subjectBreakdown: res.subject_breakdown
+        subjectBreakdown: res.subject_breakdown,
+        vaultFolder: res.vault_folder || null,
+        vaultFile: res.vault_file || null,
+        cloudSyncNote: authSkipped
+          ? 'Saved locally only — Firebase Cloud backup was skipped because Google Admin is not signed in. Click "Connect Google & Back Up to Cloud" below so this exam stays saved across restarts.'
+          : (!fbSync.synced || (fileSync && !fileSync.synced)) && syncErr
+          ? `Cloud Firestore sync note: ${syncErr}`
+          : null,
       });
 
-      const [updatedExams, updatedSubjects] = await Promise.all([
+      const [updatedExams, updatedSubjects, updatedFolders, updatedFiles] = await Promise.all([
         api.getExams({ role: 'admin' }),
-        api.getSubjects()
+        api.getSubjects(),
+        api.getVaultFolders().catch(() => vaultFolders),
+        api.getVaultFiles().catch(() => vaultFiles),
       ]);
       setExams(updatedExams);
       setSubjects(updatedSubjects);
+      setVaultFolders(updatedFolders);
+      setVaultFiles(updatedFiles);
 
       onUploadComplete?.();
     } catch (err: any) {
@@ -1110,6 +1423,18 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
     }
   };
 
+  const stripRowAliases = (rowObj: Record<string, any>, aliases: string[]) => {
+    const cleanSet = new Set(aliases.map((a) => a.trim().toLowerCase().replace(/[^a-z0-9]/g, '')));
+    const next = { ...rowObj };
+    for (const k of Object.keys(next)) {
+      const normK = k.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (cleanSet.has(normK)) {
+        delete next[k];
+      }
+    }
+    return next;
+  };
+
   const handlePreviewChangeSubject = (previewIdx: number, newSubjectId: string) => {
     const targetSub = subjects.find((s) => s.id === newSubjectId);
     if (!targetSub) return;
@@ -1117,12 +1442,14 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
     setValidationResult((prev) => {
       if (!prev || !prev.preview) return prev;
       const updatedPreview = [...prev.preview];
-      const targetRow = updatedPreview[previewIdx];
-      if (targetRow) {
-        updatedPreview[previewIdx] = {
-          ...targetRow,
+      const matchIdx = updatedPreview.findIndex(
+        (p, i) => (p.rowIndex !== undefined ? p.rowIndex : i) === previewIdx
+      );
+      if (matchIdx >= 0 && updatedPreview[matchIdx]) {
+        updatedPreview[matchIdx] = {
+          ...updatedPreview[matchIdx],
           subId: targetSub.id,
-          subjectName: targetSub.name
+          subjectName: targetSub.name,
         };
       }
       return { ...prev, preview: updatedPreview };
@@ -1131,10 +1458,143 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
     setParsedRows((prev) => {
       const copy = [...prev];
       if (copy[previewIdx]) {
+        const cleaned = stripRowAliases(copy[previewIdx], [
+          'subject',
+          'subject_name',
+          'subject name',
+          'section',
+          'category',
+          'subject_id',
+          'sub_id',
+          'विषय',
+        ]);
         copy[previewIdx] = {
-          ...copy[previewIdx],
+          ...cleaned,
           subject: targetSub.name,
-          subject_id: targetSub.id
+          subject_id: targetSub.id,
+        };
+      }
+      return copy;
+    });
+  };
+
+  const handlePreviewChangeImage = (
+    previewIdx: number,
+    imageUrl: string,
+    field: 'image_url' | 'option_a_image_url' | 'option_b_image_url' | 'option_c_image_url' | 'option_d_image_url' = 'image_url'
+  ) => {
+    const optionAliasMap: Record<
+      string,
+      { enKey: string; placeholder: string; aliases: string[] }
+    > = {
+      option_a_image_url: {
+        enKey: 'option_a_en',
+        placeholder: 'Option A',
+        aliases: ['option_a_en', 'option a en', 'option a', 'opt_a', 'opt a', 'a', 'option 1', 'option1', '(a)', 'choice a'],
+      },
+      option_b_image_url: {
+        enKey: 'option_b_en',
+        placeholder: 'Option B',
+        aliases: ['option_b_en', 'option b en', 'option b', 'opt_b', 'opt b', 'b', 'option 2', 'option2', '(b)', 'choice b'],
+      },
+      option_c_image_url: {
+        enKey: 'option_c_en',
+        placeholder: 'Option C',
+        aliases: ['option_c_en', 'option c en', 'option c', 'opt_c', 'opt c', 'c', 'option 3', 'option3', '(c)', 'choice c'],
+      },
+      option_d_image_url: {
+        enKey: 'option_d_en',
+        placeholder: 'Option D',
+        aliases: ['option_d_en', 'option d en', 'option d', 'opt_d', 'opt d', 'd', 'option 4', 'option4', '(d)', 'choice d'],
+      },
+    };
+    const meta = optionAliasMap[field];
+
+    setValidationResult((prev) => {
+      if (!prev || !prev.preview) return prev;
+      const updatedPreview = [...prev.preview];
+      const matchIdx = updatedPreview.findIndex(
+        (p, i) => (p.rowIndex !== undefined ? p.rowIndex : i) === previewIdx
+      );
+      const targetRow = matchIdx >= 0 ? updatedPreview[matchIdx] : undefined;
+      if (targetRow && matchIdx >= 0) {
+        const extra =
+          meta && imageUrl && targetRow[meta.enKey] === meta.placeholder
+            ? { [meta.enKey]: '' }
+            : {};
+        updatedPreview[matchIdx] = {
+          ...targetRow,
+          [field]: imageUrl,
+          ...extra,
+        };
+      }
+      return { ...prev, preview: updatedPreview };
+    });
+
+    setParsedRows((prev) => {
+      const copy = [...prev];
+      if (copy[previewIdx]) {
+        const clearPlaceholder = Boolean(
+          meta &&
+            imageUrl &&
+            (copy[previewIdx][meta.enKey] === meta.placeholder ||
+              copy[previewIdx][meta.placeholder] === meta.placeholder)
+        );
+        const base = clearPlaceholder
+          ? stripRowAliases(copy[previewIdx], meta.aliases)
+          : copy[previewIdx];
+        copy[previewIdx] = {
+          ...base,
+          [field]: imageUrl,
+          ...(clearPlaceholder ? { [meta.enKey]: '' } : {}),
+        };
+      }
+      return copy;
+    });
+  };
+
+  const handlePreviewChangeOptionText = (
+    previewIdx: number,
+    optKey: 'a' | 'b' | 'c' | 'd',
+    textValue: string
+  ) => {
+    const enField = `option_${optKey}_en`;
+    const numMap = { a: '1', b: '2', c: '3', d: '4' };
+    const optionAliases = [
+      `option_${optKey}_en`,
+      `option ${optKey} en`,
+      `option ${optKey}`,
+      `opt_${optKey}`,
+      `opt ${optKey}`,
+      optKey,
+      `option ${numMap[optKey]}`,
+      `option${numMap[optKey]}`,
+      `(${optKey})`,
+      `choice ${optKey}`,
+    ];
+
+    setValidationResult((prev) => {
+      if (!prev || !prev.preview) return prev;
+      const updatedPreview = [...prev.preview];
+      const matchIdx = updatedPreview.findIndex(
+        (p, i) => (p.rowIndex !== undefined ? p.rowIndex : i) === previewIdx
+      );
+      if (matchIdx >= 0 && updatedPreview[matchIdx]) {
+        updatedPreview[matchIdx] = {
+          ...updatedPreview[matchIdx],
+          [enField]: textValue,
+        };
+      }
+      return { ...prev, preview: updatedPreview };
+    });
+
+    setParsedRows((prev) => {
+      const copy = [...prev];
+      if (copy[previewIdx]) {
+        const cleaned = stripRowAliases(copy[previewIdx], optionAliases);
+        copy[previewIdx] = {
+          ...cleaned,
+          [enField]: textValue,
         };
       }
       return copy;
@@ -1223,19 +1683,40 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
 
   const handleSaveAllAIOrganized = async () => {
     if (!aiOrganizedQuestions.length) return;
+    if (destinationMode === 'create_new_exam' && newExamStatus === 'scheduled' && !newExamStartDatetime) {
+      setGeneralError('Please choose a Publish Date & Time when scheduling a new mock test.');
+      return;
+    }
+    if (destinationMode === 'bank_only' && vaultPublishStatus === 'scheduled' && !vaultStartDatetime) {
+      setGeneralError('Please choose a Publish Date & Time when scheduling this PYQ paper.');
+      return;
+    }
     setAiSaving(true);
     setGeneralError(null);
     setDriveSyncProgress('');
     try {
       let questionsForSave = aiOrganizedQuestions;
-      if (hasGoogleDriveToken()) {
-        const driveRes = await resolveDiagramUrlsForBulkRows(aiOrganizedQuestions, (done, total) => {
-          setDriveSyncProgress(`Uploading question diagrams to Google Drive (${done}/${total})...`);
+      if (hasGoogleDriveToken() || hasEmbeddedDiagramsInRows(aiOrganizedQuestions)) {
+        const defaultSubName = subjects.find((s) => s.id === selectedSubjectId)?.name;
+        const driveRes = await resolveDiagramUrlsForBulkRows(aiOrganizedQuestions, {
+          examName: resolveActiveExamName(),
+          resolveSubjectName: (row) => row.subject_name || row.subjectName || row.subject || defaultSubName,
+          autoConnect: true,
+          onProgress: (done, total) => {
+            setDriveSyncProgress(`Uploading question diagrams to Google Drive (${done}/${total})...`);
+          },
         });
         questionsForSave = driveRes.rows;
         setAiOrganizedQuestions(driveRes.rows);
       }
       setDriveSyncProgress('');
+
+      const explicitAiExamTotal =
+        destinationMode === 'create_new_exam' && Number(newExamTotalMarks) > 0
+          ? Number(newExamTotalMarks)
+          : destinationMode === 'bank_only' && Number(vaultTotalMarks) > 0
+          ? Number(vaultTotalMarks)
+          : undefined;
 
       let createExamPayload = undefined;
       if (destinationMode === 'create_new_exam') {
@@ -1244,24 +1725,71 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
           duration_minutes: newExamDuration || 60,
           negative_marks: newExamNegativeMarks !== undefined ? newExamNegativeMarks : 0.25,
           status: newExamStatus,
+          start_datetime: fromDatetimeLocalInput(newExamStartDatetime),
+          end_datetime: fromDatetimeLocalInput(newExamEndDatetime),
+          total_marks: explicitAiExamTotal,
           description: newExamDescription || 'AI Organized Comprehensive Computer Based Test (CBT)',
           subject_id: selectedSubjectId || undefined
         };
       }
 
+      const resolvedFolderId =
+        vaultFolderChoice !== 'auto' && vaultFolderChoice !== '__new__' ? vaultFolderChoice : undefined;
+      const resolvedFolderName =
+        vaultFolderChoice === '__new__' && vaultCustomFolderName.trim()
+          ? vaultCustomFolderName.trim()
+          : undefined;
+
       const res = await api.saveOrganizedQuestionsWithAI({
         questions: questionsForSave,
         exam_id: destinationMode === 'attach_existing_exam' ? selectedExamId || undefined : undefined,
         create_exam: createExamPayload,
-        source_type: 'ai_generated'
+        source_type: bulkSourceType || 'ai_generated',
+        source_exam: bulkSourceExam.trim() || undefined,
+        source_year: bulkSourceYear.trim() || undefined,
+        exam_date: bulkSourceDate.trim() || undefined,
+        tier: bulkSourceTier.trim() || undefined,
+        shift: bulkSourceShift.trim() || undefined,
+        folder_id: resolvedFolderId,
+        folder_name: resolvedFolderName,
+        file_id: vaultFileId || undefined,
+        file_name: vaultFileName.trim() || undefined,
+        original_filename: originalFilename || file?.name || undefined,
+        total_marks: explicitAiExamTotal,
+        publish_status:
+          destinationMode === 'create_new_exam'
+            ? newExamStatus
+            : destinationMode === 'bank_only'
+            ? vaultPublishStatus
+            : undefined,
+        start_datetime:
+          destinationMode === 'create_new_exam'
+            ? fromDatetimeLocalInput(newExamStartDatetime)
+            : destinationMode === 'bank_only'
+            ? fromDatetimeLocalInput(vaultStartDatetime)
+            : undefined,
+        end_datetime:
+          destinationMode === 'create_new_exam'
+            ? fromDatetimeLocalInput(newExamEndDatetime)
+            : destinationMode === 'bank_only'
+            ? fromDatetimeLocalInput(vaultEndDatetime)
+            : undefined,
       });
 
-      await syncQuestionsAndExamToFirestore({
+      const fbSync = await syncQuestionsAndExamToFirestore({
         exam: res.exam || null,
         questions: res.questions || [],
-        questionIds: res.question_ids,
+        questionIds: res.exam?.question_ids || res.question_ids,
       });
+      if (res.vault_folder) await syncVaultFolderToFirestore(res.vault_folder);
+      const fileSync = res.vault_file
+        ? await syncVaultFileToFirestore(res.vault_file, res.vault_question_ids)
+        : null;
 
+      const authSkipped = Boolean(fbSync.skippedAuth || fileSync?.skippedAuth);
+      const syncErr = fbSync.error || fileSync?.error;
+
+      setCloudRecoverySuccess(null);
       const chosenExam = exams.find((e) => e.id === selectedExamId);
       setAiSuccessInfo({
         count: res.saved_count,
@@ -1269,15 +1797,26 @@ Explanation: Dr. Rajendra Prasad was the first President from 1950 to 1962.`;
         examName: res.exam_name || chosenExam?.name,
         examCreated: res.exam_created,
         message: res.message,
-        subjectBreakdown: aiSubjectBreakdown
+        subjectBreakdown: aiSubjectBreakdown,
+        vaultFolder: res.vault_folder || null,
+        vaultFile: res.vault_file || null,
+        cloudSyncNote: authSkipped
+          ? 'Saved locally only — Firebase Cloud backup was skipped because Google Admin is not signed in. Click "Connect Google & Back Up to Cloud" below so this exam stays saved across restarts.'
+          : (!fbSync.synced || (fileSync && !fileSync.synced)) && syncErr
+          ? `Cloud Firestore sync note: ${syncErr}`
+          : null,
       });
 
-      const [updatedExams, updatedSubjects] = await Promise.all([
+      const [updatedExams, updatedSubjects, updatedFolders, updatedFiles] = await Promise.all([
         api.getExams({ role: 'admin' }),
-        api.getSubjects()
+        api.getSubjects(),
+        api.getVaultFolders().catch(() => vaultFolders),
+        api.getVaultFiles().catch(() => vaultFiles),
       ]);
       setExams(updatedExams);
       setSubjects(updatedSubjects);
+      setVaultFolders(updatedFolders);
+      setVaultFiles(updatedFiles);
 
       onUploadComplete?.();
     } catch (err: any) {
@@ -1370,32 +1909,35 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
   return (
     <div className="p-3.5 sm:p-6 lg:p-8 space-y-5 sm:space-y-6 max-w-6xl mx-auto">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight flex items-center space-x-2">
-            <Upload className="w-5 h-5 sm:w-6 sm:h-6 text-indigo-600 shrink-0" />
-            <span>Bulk Question Upload & Subject Manager</span>
+          <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-blue-700 block">
+            Intake &amp; Categorization
+          </span>
+          <h1 className="font-display text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight mt-0.5">
+            Bulk Question Upload &amp; Subject Manager
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Auto-categorize questions into subjects, pre-fill question counts, and upload via file or text.
+            Auto-categorize questions into subjects, save into Vault folders, and upload via PDF, CSV, or text.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 w-full sm:w-auto">
           <button
             onClick={() => setShowPromptModal(true)}
-            className="min-h-[44px] flex-1 sm:flex-none px-3.5 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-2 transition cursor-pointer"
+            className="min-h-[44px] justify-center px-3.5 py-2.5 bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer whitespace-nowrap shrink-0"
           >
-            <Bot className="w-4 h-4" />
-            <span>Multi-Subject Prompt Helper</span>
+            <Bot className="w-4 h-4 shrink-0" />
+            <span className="sm:hidden">Prompt Helper</span>
+            <span className="hidden sm:inline">Multi-Subject Prompt Helper</span>
           </button>
 
           <button
             onClick={downloadMultiSubjectTemplate}
-            className="min-h-[44px] flex-1 sm:flex-none px-3.5 py-2.5 bg-white border border-slate-300 hover:bg-slate-50 active:bg-slate-100 text-slate-800 text-xs font-bold rounded-xl shadow-2xs flex items-center justify-center space-x-2 transition cursor-pointer"
+            className="min-h-[44px] justify-center px-3.5 py-2.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold rounded-xl shadow-2xs flex items-center space-x-2 transition cursor-pointer whitespace-nowrap shrink-0"
           >
-            <Download className="w-4 h-4 text-indigo-600" />
-            <span>Download Template</span>
+            <Download className="w-4 h-4 text-blue-600 shrink-0" />
+            <span>Template</span>
           </button>
         </div>
       </div>
@@ -1418,6 +1960,71 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
         </div>
       )}
 
+      {/* GMAIL GOOGLE DRIVE AUTO-DIAGRAM STORAGE BAR */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-1 min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center space-x-1.5 text-xs font-extrabold text-slate-900">
+              <HardDrive className={`w-4 h-4 ${driveConnected ? 'text-emerald-600' : 'text-indigo-600'} shrink-0`} />
+              <span>Diagram Auto-Save to Gmail Drive:</span>
+            </span>
+            {driveConnected ? (
+              <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                <span className="truncate max-w-[220px]">{driveEmail || 'Connected'}</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                Connects automatically when diagrams exist (or click Connect)
+              </span>
+            )}
+          </div>
+          <div className="flex items-center space-x-1.5 text-[11px] text-indigo-800">
+            <FolderTree className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span className="font-semibold shrink-0">Folder Structure:</span>
+            <span className="font-mono font-bold truncate">
+              {formatDriveFolderPath(
+                resolveActiveExamName(),
+                currentSelectedSubject?.name || '<Question Subject>'
+              )}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {driveConnected ? (
+            <>
+              <button
+                type="button"
+                onClick={handleSwitchDriveGmail}
+                disabled={switchingGmail}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold flex items-center space-x-1.5 transition cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${switchingGmail ? 'animate-spin' : ''}`} />
+                <span>{switchingGmail ? 'Switching...' : 'Switch Gmail'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDisconnectDriveGmail}
+                className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-50 hover:bg-rose-50 text-slate-600 hover:text-rose-700 border border-slate-200 text-xs font-bold transition cursor-pointer"
+              >
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={handleConnectDriveGmail}
+              disabled={connectingDrive}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center space-x-1.5 shadow-2xs transition cursor-pointer disabled:opacity-50"
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>{connectingDrive ? 'Connecting Gmail...' : 'Connect Gmail Drive'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* 1. LIVE SUBJECT QUESTION BANK STATUS */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1432,20 +2039,20 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3 tabular-nums">
           {subjects.map((sub) => (
             <div
               key={sub.id}
-              className="p-3 bg-slate-50 hover:bg-slate-100/80 border border-slate-200 rounded-xl transition flex flex-col justify-between"
+              className="p-3.5 bg-white hover:border-blue-300 border border-slate-200 rounded-xl transition flex flex-col justify-between"
             >
               <span className="text-xs font-bold text-slate-800 truncate" title={sub.name}>
                 {sub.name}
               </span>
               <div className="mt-2 flex items-baseline justify-between">
-                <span className="text-lg font-black text-indigo-700">
+                <span className="font-display text-lg font-extrabold text-blue-700">
                   {sub.question_count || 0}
                 </span>
-                <span className="text-[10px] text-slate-400 uppercase font-semibold">Questions</span>
+                <span className="text-[10px] text-slate-400 uppercase font-semibold">Qs</span>
               </div>
             </div>
           ))}
@@ -1453,26 +2060,23 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
       </div>
 
       {/* 2. MULTI-SUBJECT BLUEPRINT & PRE-FILLED TEMPLATE BUILDER */}
-      <div className="bg-gradient-to-br from-indigo-50/80 via-white to-blue-50/60 rounded-2xl border border-indigo-100 p-4 sm:p-6 shadow-2xs space-y-4">
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-2xs space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div className="flex items-center space-x-2">
-              <Sliders className="w-5 h-5 text-indigo-600" />
-              <h3 className="font-black text-base text-slate-900">
-                Multi-Subject Question Blueprint (Distribution Settings)
-              </h3>
-            </div>
-            <p className="text-xs text-slate-600 mt-0.5">
-              Specify how many questions you want for each subject. Download a pre-labeled template with exact row counts or copy a tailored prompt.
+            <h3 className="font-display font-bold text-sm sm:text-base text-slate-900">
+              Multi-Subject Question Blueprint
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Specify target question counts per subject for pre-labeled templates or tailored prompts.
             </p>
           </div>
 
           <button
             onClick={() => setShowPlanner(!showPlanner)}
-            className="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center space-x-1 cursor-pointer"
+            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs font-bold text-blue-700 hover:bg-blue-50 flex items-center space-x-1 cursor-pointer whitespace-nowrap"
           >
             <span>{showPlanner ? 'Hide Planner' : 'Show Planner'}</span>
-            {showPlanner ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            {showPlanner ? <ChevronUp className="w-4 h-4 shrink-0" /> : <ChevronDown className="w-4 h-4 shrink-0" />}
           </button>
         </div>
 
@@ -1484,17 +2088,17 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                   key={plan.subjectId}
                   className={`p-3.5 rounded-xl border transition ${
                     plan.enabled
-                      ? 'bg-white border-indigo-200 shadow-xs ring-1 ring-indigo-200'
-                      : 'bg-slate-100/70 border-slate-200 opacity-60'
+                      ? 'bg-white border-blue-200 shadow-2xs'
+                      : 'bg-slate-50 border-slate-200 opacity-65'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1 mb-2">
-                    <label className="flex items-center space-x-2 text-xs font-bold text-slate-800 cursor-pointer">
+                  <div className="flex items-center justify-between gap-1 mb-2.5">
+                    <label className="flex items-center space-x-2 text-xs font-bold text-slate-800 cursor-pointer min-h-[28px]">
                       <input
                         type="checkbox"
                         checked={plan.enabled}
                         onChange={() => toggleSubjectPlanEnabled(plan.subjectId)}
-                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                        className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                       />
                       <span className="truncate" title={plan.subjectName}>
                         {plan.subjectName}
@@ -1504,14 +2108,14 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
 
                   {plan.enabled ? (
                     <div className="flex items-center justify-between bg-slate-50 p-1.5 rounded-lg border border-slate-200">
-                      <span className="text-[11px] text-slate-500 font-semibold pl-1">Target Qs:</span>
+                      <span className="text-[11px] text-slate-500 font-semibold pl-1">Target:</span>
                       <div className="flex items-center space-x-1">
                         <button
                           type="button"
                           onClick={() => updateSubjectPlanCount(plan.subjectId, plan.count - 5)}
-                          className="w-6 h-6 flex items-center justify-center rounded-md bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-black shadow-2xs cursor-pointer"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-md bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
                         >
-                          <Minus className="w-3 h-3" />
+                          <Minus className="w-3.5 h-3.5" />
                         </button>
                         <input
                           type="number"
@@ -1521,19 +2125,19 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                           onChange={(e) =>
                             updateSubjectPlanCount(plan.subjectId, parseInt(e.target.value) || 1)
                           }
-                          className="w-12 text-center text-xs font-black text-indigo-700 bg-white border border-slate-300 rounded-md py-0.5"
+                          className="w-12 min-h-[36px] text-center text-sm sm:text-xs font-bold text-blue-700 bg-white border border-slate-300 rounded-md py-0.5 tabular-nums"
                         />
                         <button
                           type="button"
                           onClick={() => updateSubjectPlanCount(plan.subjectId, plan.count + 5)}
-                          className="w-6 h-6 flex items-center justify-center rounded-md bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-black shadow-2xs cursor-pointer"
+                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-md bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
                         >
-                          <Plus className="w-3 h-3" />
+                          <Plus className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>
                   ) : (
-                    <div className="text-[11px] text-slate-400 italic py-1 text-center">
+                    <div className="text-[11px] text-slate-400 py-2 text-center">
                       Excluded from template
                     </div>
                   )}
@@ -1541,35 +2145,32 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
               ))}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-indigo-100/80 bg-white/60 p-3 rounded-xl">
-              <div className="flex items-center space-x-2 text-xs">
-                <span className="font-bold text-slate-700">Planned Total:</span>
-                <span className="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-black text-xs">
-                  {totalPlannedQuestions} Questions
-                </span>
-                <span className="text-slate-400">•</span>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
+              <div className="flex items-center space-x-2 text-xs tabular-nums">
+                <span className="font-bold text-slate-800">{totalPlannedQuestions} Total Questions</span>
+                <span className="text-slate-300">·</span>
                 <span className="text-slate-500 font-medium">
                   {subjectPlans.filter((p) => p.enabled).length} Subjects Active
                 </span>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
                 <button
                   type="button"
                   onClick={downloadMultiSubjectTemplate}
-                  className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-1.5 transition cursor-pointer"
+                  className="min-h-[44px] px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download Pre-filled Template ({totalPlannedQuestions} Rows)</span>
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <span className="tabular-nums">Pre-filled Template ({totalPlannedQuestions} Rows)</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setShowPromptModal(true)}
-                  className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-1.5 transition cursor-pointer"
+                  className="min-h-[44px] px-3.5 py-2 bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap"
                 >
-                  <Bot className="w-3.5 h-3.5" />
-                  <span>Copy Prompt for these {totalPlannedQuestions} Qs</span>
+                  <Bot className="w-3.5 h-3.5 shrink-0" />
+                  <span className="tabular-nums">Copy Prompt ({totalPlannedQuestions} Qs)</span>
                 </button>
               </div>
             </div>
@@ -1600,25 +2201,25 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-stretch">
           <div
             onClick={() => setDestinationMode('create_new_exam')}
-            className={`p-3.5 rounded-xl border-2 transition cursor-pointer relative ${
+            className={`p-3.5 rounded-xl border-2 transition cursor-pointer flex flex-col justify-between ${
               destinationMode === 'create_new_exam'
-                ? 'border-indigo-600 bg-gradient-to-br from-indigo-50/80 via-white to-purple-50/50 shadow-xs'
+                ? 'border-blue-600 bg-blue-50/40 shadow-xs'
                 : 'border-slate-200 bg-slate-50/60 hover:bg-white hover:border-slate-300'
             }`}
           >
-            <div className="flex items-start justify-between">
+            <div className="flex items-start justify-between gap-2">
               <div className="flex items-center space-x-2">
-                <div className={`p-1.5 rounded-lg ${destinationMode === 'create_new_exam' ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
+                <div className={`p-1.5 rounded-lg shrink-0 ${destinationMode === 'create_new_exam' ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
                   <PlusCircle className="w-4 h-4" />
                 </div>
                 <div>
-                  <h4 className="text-xs font-black text-slate-900">
+                  <h4 className="text-xs font-bold text-slate-900">
                     Create New Mock Test
                   </h4>
-                  <p className="text-[10px] font-bold text-indigo-600">Instant Exam Creation (Recommended)</p>
+                  <p className="text-[10px] font-bold text-blue-700">Instant Exam Creation</p>
                 </div>
               </div>
               <input
@@ -1626,32 +2227,32 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                 name="destinationMode"
                 checked={destinationMode === 'create_new_exam'}
                 onChange={() => setDestinationMode('create_new_exam')}
-                className="mt-1 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                className="mt-1 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
               />
             </div>
             <p className="text-[11px] text-slate-500 mt-2">
-              AI will organize the questions, create a new mock test immediately, and sequence all questions automatically.
+              Organizes questions, creates a new mock test immediately, and links everything sequentially.
             </p>
           </div>
 
           <div
             onClick={() => setDestinationMode('attach_existing_exam')}
-            className={`p-3.5 rounded-xl border-2 transition cursor-pointer relative ${
+            className={`p-3.5 rounded-xl border-2 transition cursor-pointer flex flex-col justify-between ${
               destinationMode === 'attach_existing_exam'
-                ? 'border-indigo-600 bg-gradient-to-br from-indigo-50/80 via-white to-purple-50/50 shadow-xs'
+                ? 'border-blue-600 bg-blue-50/40 shadow-xs'
                 : 'border-slate-200 bg-slate-50/60 hover:bg-white hover:border-slate-300'
             }`}
           >
-            <div className="flex items-start justify-between">
+            <div className="flex items-start justify-between gap-2">
               <div className="flex items-center space-x-2">
-                <div className={`p-1.5 rounded-lg ${destinationMode === 'attach_existing_exam' ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
+                <div className={`p-1.5 rounded-lg shrink-0 ${destinationMode === 'attach_existing_exam' ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
                   <BookOpen className="w-4 h-4" />
                 </div>
                 <div>
-                  <h4 className="text-xs font-black text-slate-900">
+                  <h4 className="text-xs font-bold text-slate-900">
                     Attach to Existing Exam
                   </h4>
-                  <p className="text-[10px] font-bold text-slate-500">Add to an existing test</p>
+                  <p className="text-[10px] font-bold text-slate-500">Append to existing test</p>
                 </div>
               </div>
               <input
@@ -1659,7 +2260,7 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                 name="destinationMode"
                 checked={destinationMode === 'attach_existing_exam'}
                 onChange={() => setDestinationMode('attach_existing_exam')}
-                className="mt-1 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                className="mt-1 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
               />
             </div>
             <p className="text-[11px] text-slate-500 mt-2">
@@ -1669,22 +2270,22 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
 
           <div
             onClick={() => setDestinationMode('bank_only')}
-            className={`p-3.5 rounded-xl border-2 transition cursor-pointer relative ${
+            className={`p-3.5 rounded-xl border-2 transition cursor-pointer flex flex-col justify-between ${
               destinationMode === 'bank_only'
-                ? 'border-indigo-600 bg-gradient-to-br from-indigo-50/80 via-white to-purple-50/50 shadow-xs'
+                ? 'border-blue-600 bg-blue-50/40 shadow-xs'
                 : 'border-slate-200 bg-slate-50/60 hover:bg-white hover:border-slate-300'
             }`}
           >
-            <div className="flex items-start justify-between">
+            <div className="flex items-start justify-between gap-2">
               <div className="flex items-center space-x-2">
-                <div className={`p-1.5 rounded-lg ${destinationMode === 'bank_only' ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
+                <div className={`p-1.5 rounded-lg shrink-0 ${destinationMode === 'bank_only' ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-700'}`}>
                   <Layers className="w-4 h-4" />
                 </div>
                 <div>
-                  <h4 className="text-xs font-black text-slate-900">
-                    Question Bank Only
+                  <h4 className="text-xs font-bold text-slate-900">
+                    Question Bank &amp; Vault Only
                   </h4>
-                  <p className="text-[10px] font-bold text-slate-500">Save to vault for later</p>
+                  <p className="text-[10px] font-bold text-slate-500">Save to folder for later</p>
                 </div>
               </div>
               <input
@@ -1692,11 +2293,11 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                 name="destinationMode"
                 checked={destinationMode === 'bank_only'}
                 onChange={() => setDestinationMode('bank_only')}
-                className="mt-1 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                className="mt-1 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
               />
             </div>
             <p className="text-[11px] text-slate-500 mt-2">
-              Store questions in the Question Bank only so you can attach them to any test later.
+              Store questions cleanly in Question Vault folders so you can publish or build tests later.
             </p>
           </div>
         </div>
@@ -1732,7 +2333,7 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-6 gap-3">
               <div className="md:col-span-2 space-y-1">
                 <label className="block text-[11px] font-bold text-slate-700">
                   Mock Test Name / Title *
@@ -1742,30 +2343,30 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                   value={newExamName}
                   onChange={(e) => setNewExamName(e.target.value)}
                   placeholder="e.g. SSC CGL 2026 Full Length Mock Test #1"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-bold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
 
-              <div className="space-y-1">
-                <label className="block text-[11px] font-bold text-slate-700 flex items-center justify-between">
+              <div className="md:col-span-2 space-y-1">
+                <label className="text-[11px] font-bold text-slate-700 flex items-center justify-between">
                   <span>Duration (Minutes)</span>
                   <span className="text-indigo-600 font-mono text-[10px]">{newExamDuration}m</span>
                 </label>
-                <div className="flex flex-wrap sm:flex-nowrap gap-1">
+                <div className="flex flex-wrap sm:flex-nowrap gap-1.5">
                   <input
                     type="number"
                     min={5}
                     max={360}
                     value={newExamDuration}
                     onChange={(e) => setNewExamDuration(Number(e.target.value) || 60)}
-                    className="w-full px-2.5 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
+                    className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-bold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
                   />
                   {[45, 60, 90].map((mins) => (
                     <button
                       key={mins}
                       type="button"
                       onClick={() => setNewExamDuration(mins)}
-                      className={`px-2 py-1 text-[10px] font-bold rounded-lg border transition cursor-pointer ${
+                      className={`min-h-[38px] px-2.5 py-1 text-[11px] font-bold rounded-lg border transition cursor-pointer ${
                         newExamDuration === mins ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
                       }`}
                     >
@@ -1775,44 +2376,94 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-bold text-slate-700">
-                    Negative Mark
-                  </label>
-                  <select
-                    value={newExamNegativeMarks}
-                    onChange={(e) => setNewExamNegativeMarks(Number(e.target.value))}
-                    className="w-full px-2 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
-                  >
-                    <option value={0}>0.00 (None)</option>
-                    <option value={0.25}>-0.25 (1/4)</option>
-                    <option value={0.33}>-0.33 (1/3)</option>
-                    <option value={0.5}>-0.50 (1/2)</option>
-                    <option value={1}>-1.00</option>
-                  </select>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-bold text-slate-700">
-                    Status
-                  </label>
-                  <select
-                    value={newExamStatus}
-                    onChange={(e) => setNewExamStatus(e.target.value as 'live' | 'draft')}
-                    className="w-full px-2 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
-                  >
-                    <option value="live">Live (Active)</option>
-                    <option value="draft">Draft (Hidden)</option>
-                  </select>
-                </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-slate-700">
+                  Total Marks
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.5"
+                  value={newExamTotalMarks}
+                  onChange={(e) => setNewExamTotalMarks(e.target.value)}
+                  placeholder="Auto (Sum)"
+                  className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-bold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
+                />
               </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-slate-700">
+                  Negative Mark
+                </label>
+                <select
+                  value={newExamNegativeMarks}
+                  onChange={(e) => setNewExamNegativeMarks(Number(e.target.value))}
+                  className="w-full min-h-[44px] px-2 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-bold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value={0}>0.00 (None)</option>
+                  <option value={0.25}>-0.25 (1/4)</option>
+                  <option value={0.33}>-0.33 (1/3)</option>
+                  <option value={0.5}>-0.50 (1/2)</option>
+                  <option value={1}>-1.00</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-slate-700 flex items-center space-x-1">
+                  <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Portal Release Mode</span>
+                </label>
+                <select
+                  value={newExamStatus}
+                  onChange={(e) => setNewExamStatus(e.target.value as 'draft' | 'scheduled' | 'live')}
+                  className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-bold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value="draft">Draft (Save Privately — Hidden from Students)</option>
+                  <option value="scheduled">Scheduled (Publish at Specific Date &amp; Time)</option>
+                  <option value="live">Live Now (Publish Immediately to Student Portal)</option>
+                </select>
+              </div>
+
+              {(newExamStatus === 'scheduled' || newExamStatus === 'live') && (
+                <>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-700 flex items-center space-x-1">
+                      <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>{newExamStatus === 'scheduled' ? 'Publish Date & Time *' : 'Publish / Start Date (Opt)'}</span>
+                    </label>
+                    <input
+                      type="datetime-local"
+                      value={newExamStartDatetime}
+                      onChange={(e) => setNewExamStartDatetime(e.target.value)}
+                      className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-700 flex items-center space-x-1">
+                      <Clock className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Close / End Date &amp; Time (Optional)</span>
+                    </label>
+                    <input
+                      type="datetime-local"
+                      value={newExamEndDatetime}
+                      onChange={(e) => setNewExamEndDatetime(e.target.value)}
+                      className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                </>
+              )}
             </div>
 
             <div className="flex items-center space-x-2 text-[11px] text-indigo-700 bg-white/80 p-2 rounded-lg border border-indigo-100">
               <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
               <span>
-                <strong>One-Click Workflow:</strong> When you click <em>Save All Questions</em> or <em>Import</em> below, this new test will be created immediately and all questions (1 to {aiOrganizedQuestions.length || parsedRows.length || 'N'}) will be linked automatically.
+                {newExamStatus === 'draft'
+                  ? 'Draft Mode: Questions and test metadata save safely without going live on Student Portal until you publish or schedule them.'
+                  : newExamStatus === 'scheduled'
+                  ? 'Scheduled Mode: Exam appears as "Coming Soon" and automatically unlocks for students at your chosen Date & Time.'
+                  : 'Live Mode: Mock test publishes immediately to the Student Portal after import.'}
               </span>
             </div>
           </div>
@@ -1820,14 +2471,14 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
 
         {destinationMode === 'attach_existing_exam' && (
           <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
-            <label className="block text-xs font-bold text-slate-800 flex items-center space-x-1.5">
+            <label className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
               <BookOpen className="w-4 h-4 text-indigo-600" />
               <span>Select Existing Mock Test / Exam</span>
             </label>
             <select
               value={selectedExamId}
               onChange={(e) => handleExamChange(e.target.value)}
-              className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-xs font-semibold bg-white focus:ring-2 focus:ring-indigo-500"
+              className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold bg-white focus:ring-2 focus:ring-indigo-500"
             >
               <option value="">-- Choose an exam from list --</option>
               {exams.map((ex) => (
@@ -1860,14 +2511,14 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
           <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-800 flex items-center space-x-1.5">
+            <label className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
               <Layers className="w-4 h-4 text-indigo-600" />
               <span>Subject Categorization Mode</span>
             </label>
             <select
               value={selectedSubjectId}
               onChange={(e) => setSelectedSubjectId(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold bg-white focus:ring-2 focus:ring-indigo-500"
+              className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold bg-white focus:ring-2 focus:ring-indigo-500"
             >
               <option value="">AI Auto-Detect Subject per Question (Recommended)</option>
               {subjects.map((sub) => (
@@ -1888,7 +2539,7 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-800 flex items-center space-x-1.5">
+            <label className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
               <Globe className="w-4 h-4 text-indigo-600" />
               <span>Target Language Format</span>
             </label>
@@ -1896,7 +2547,7 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
               <button
                 type="button"
                 onClick={() => setLanguageMode('bilingual')}
-                className={`flex-1 py-1.5 px-2 whitespace-nowrap rounded-lg transition cursor-pointer ${
+                className={`min-h-[38px] flex-1 py-1.5 px-2 whitespace-nowrap rounded-lg transition cursor-pointer ${
                   languageMode === 'bilingual'
                     ? 'bg-white text-indigo-700 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1907,7 +2558,7 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
               <button
                 type="button"
                 onClick={() => setLanguageMode('en')}
-                className={`flex-1 py-1.5 px-2 whitespace-nowrap rounded-lg transition cursor-pointer ${
+                className={`min-h-[38px] flex-1 py-1.5 px-2 whitespace-nowrap rounded-lg transition cursor-pointer ${
                   languageMode === 'en'
                     ? 'bg-white text-indigo-700 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1918,7 +2569,7 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
               <button
                 type="button"
                 onClick={() => setLanguageMode('hi')}
-                className={`flex-1 py-1.5 px-2 whitespace-nowrap rounded-lg transition cursor-pointer ${
+                className={`min-h-[38px] flex-1 py-1.5 px-2 whitespace-nowrap rounded-lg transition cursor-pointer ${
                   languageMode === 'hi'
                     ? 'bg-white text-indigo-700 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1933,13 +2584,13 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100">
-          <div>
-            <label className="block text-[11px] font-bold text-slate-700 mb-1">Question Source Classification</label>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-100">
+          <div className="lg:col-span-1">
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">Source Classification</label>
             <select
               value={bulkSourceType}
               onChange={(e) => setBulkSourceType(e.target.value as any)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold bg-white focus:ring-2 focus:ring-indigo-500"
+              className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold bg-white focus:ring-2 focus:ring-indigo-500"
             >
               <option value="manual">Manual</option>
               <option value="official_pyq">Official PYQ</option>
@@ -1948,72 +2599,287 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
             </select>
           </div>
 
-          <div>
+          <div className="lg:col-span-2">
             <label className="block text-[11px] font-bold text-slate-700 mb-1">Source Exam (Optional)</label>
             <input
               type="text"
               value={bulkSourceExam}
               onChange={(e) => setBulkSourceExam(e.target.value)}
-              placeholder="e.g. SSC CGL (leave blank if unknown)"
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white focus:ring-2 focus:ring-indigo-500"
+              placeholder="e.g. SSC CGL, RRB NTPC"
+              className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white focus:ring-2 focus:ring-indigo-500"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] font-bold text-slate-700 mb-1">Source Year (Optional)</label>
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">Year</label>
             <input
               type="number"
               value={bulkSourceYear}
               onChange={(e) => setBulkSourceYear(e.target.value)}
-              placeholder="e.g. 2023"
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white focus:ring-2 focus:ring-indigo-500"
+              placeholder="2024"
+              className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white focus:ring-2 focus:ring-indigo-500"
             />
           </div>
+
+          <div>
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">Exam Date (Opt)</label>
+            <input
+              type="text"
+              value={bulkSourceDate}
+              onChange={(e) => setBulkSourceDate(e.target.value)}
+              placeholder="e.g. 12 Sep 2024"
+              className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white focus:ring-2 focus:ring-indigo-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">Tier / Shift (Opt)</label>
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="text"
+                value={bulkSourceTier}
+                onChange={(e) => setBulkSourceTier(e.target.value)}
+                placeholder="Tier-I"
+                className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white focus:ring-2 focus:ring-indigo-500"
+              />
+              <input
+                type="text"
+                value={bulkSourceShift}
+                onChange={(e) => setBulkSourceShift(e.target.value)}
+                placeholder="Shift 1"
+                className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Question Vault Automatic Folder & File Organization */}
+        <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center space-x-2">
+              <FolderOpen className="w-4 h-4 text-indigo-600" />
+              <span className="text-xs font-extrabold text-slate-900">
+                Save Into PYQ Exam Folder &amp; Paper File
+              </span>
+            </div>
+            <span className="text-[11px] text-slate-500 font-medium">
+              Every upload creates a separate file inside your selected exam / sub-exam folder
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1">Exam / Sub-Exam Folder</label>
+              <select
+                value={vaultFolderChoice}
+                onChange={(e) => {
+                  setVaultFolderChoice(e.target.value);
+                  setVaultFileId('');
+                }}
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold bg-white"
+              >
+                <option value="auto">Auto-Detect from Exam / Filename (SSC, Railway, etc.)</option>
+                {(() => {
+                  const topCategories = vaultFolders.filter((f) => !f.parent_id);
+                  const childrenMap = new Map<string, QuestionFolder[]>();
+                  vaultFolders.forEach((f) => {
+                    if (f.parent_id) {
+                      const arr = childrenMap.get(f.parent_id) || [];
+                      arr.push(f);
+                      childrenMap.set(f.parent_id, arr);
+                    }
+                  });
+                  return topCategories.map((cat) => {
+                    const subList = childrenMap.get(cat.id) || [];
+                    return (
+                      <React.Fragment key={cat.id}>
+                        <option value={cat.id}>
+                          {cat.name} (Category · {cat.file_count ?? 0} files)
+                        </option>
+                        {subList.map((sub) => (
+                          <option key={sub.id} value={sub.id}>
+                            &nbsp;&nbsp;↳ {cat.name} › {sub.name} ({sub.file_count ?? 0} files)
+                          </option>
+                        ))}
+                      </React.Fragment>
+                    );
+                  });
+                })()}
+                <option value="__new__">+ Create New Folder...</option>
+              </select>
+            </div>
+
+            {vaultFolderChoice === '__new__' && (
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">New Folder Name *</label>
+                <input
+                  type="text"
+                  value={vaultCustomFolderName}
+                  onChange={(e) => setVaultCustomFolderName(e.target.value)}
+                  placeholder="e.g. Bihar SSC, State Police"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white"
+                />
+              </div>
+            )}
+
+            <div className={vaultFolderChoice === '__new__' ? '' : 'md:col-span-2'}>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                Vault File Name (or Append to Existing File)
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={vaultFileName}
+                  disabled={Boolean(vaultFileId)}
+                  onChange={(e) => setVaultFileName(e.target.value)}
+                  placeholder="Auto from filename (e.g. SSC CGL 2021 Tier-1)"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white disabled:bg-slate-100"
+                />
+                <select
+                  value={vaultFileId}
+                  onChange={(e) => {
+                    const chosen = vaultFiles.find((vf) => vf.id === e.target.value);
+                    setVaultFileId(e.target.value);
+                    if (chosen) {
+                      setVaultFileName(chosen.name);
+                      setVaultFolderChoice(chosen.folder_id);
+                      if (chosen.exam_name) setBulkSourceExam(chosen.exam_name);
+                      if (chosen.pyq_year) setBulkSourceYear(String(chosen.pyq_year));
+                      if (chosen.exam_date) setBulkSourceDate(chosen.exam_date);
+                      if (chosen.tier) setBulkSourceTier(chosen.tier);
+                      if (chosen.shift) setBulkSourceShift(chosen.shift);
+                      setVaultTotalMarks(chosen.total_marks ? String(chosen.total_marks) : '');
+                      const effStatus: 'draft' | 'scheduled' | 'live' =
+                        chosen.publish_status === 'scheduled' || chosen.publish_status === 'live' || chosen.publish_status === 'draft'
+                          ? chosen.publish_status
+                          : chosen.is_published_to_students
+                          ? 'live'
+                          : 'draft';
+                      setVaultPublishStatus(effStatus);
+                      setVaultStartDatetime(toDatetimeLocalInput(chosen.start_datetime));
+                      setVaultEndDatetime(toDatetimeLocalInput(chosen.end_datetime));
+                    }
+                  }}
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold bg-white"
+                >
+                  <option value="">Create New File in Folder (Recommended)</option>
+                  {vaultFiles
+                    .filter((vf) => {
+                      if (vaultFolderChoice === 'auto' || vaultFolderChoice === '__new__') return true;
+                      return vf.folder_id === vaultFolderChoice || vf.parent_folder_id === vaultFolderChoice;
+                    })
+                    .map((vf) => (
+                      <option key={vf.id} value={vf.id}>
+                        Append to: {vf.parent_folder_name ? `${vf.parent_folder_name} › ` : ''}{vf.folder_name} / {vf.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {destinationMode === 'bank_only' && (
+            <div className="pt-2.5 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Total Marks (Optional)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.5"
+                  value={vaultTotalMarks}
+                  onChange={(e) => setVaultTotalMarks(e.target.value)}
+                  placeholder="Auto (Questions × Marks)"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-bold bg-white focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Portal Upload Status
+                </label>
+                <select
+                  value={vaultPublishStatus}
+                  onChange={(e) => setVaultPublishStatus(e.target.value as 'draft' | 'scheduled' | 'live')}
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-bold bg-white focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value="draft">Draft (Save in Vault Only)</option>
+                  <option value="scheduled">Scheduled (Set Date &amp; Time)</option>
+                  <option value="live">Live Now (Publish to Portal)</option>
+                </select>
+              </div>
+
+              {(vaultPublishStatus === 'scheduled' || vaultPublishStatus === 'live') && (
+                <>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {vaultPublishStatus === 'scheduled' ? 'Publish Date & Time *' : 'Publish Start Date (Opt)'}
+                    </label>
+                    <input
+                      type="datetime-local"
+                      value={vaultStartDatetime}
+                      onChange={(e) => setVaultStartDatetime(e.target.value)}
+                      className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold bg-white focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Close Date &amp; Time (Opt)
+                    </label>
+                    <input
+                      type="datetime-local"
+                      value={vaultEndDatetime}
+                      onChange={(e) => setVaultEndDatetime(e.target.value)}
+                      className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold bg-white focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       {/* 4. INPUT METHOD TABS */}
       {importSuccessInfo === null && aiSuccessInfo === null && (
-        <div className="flex border-b border-slate-200 space-x-3 overflow-x-auto pb-0.5">
+        <div className="flex border-b border-slate-200 space-x-2 sm:space-x-4 overflow-x-auto scrollbar-none pb-0.5">
           <button
             type="button"
             onClick={() => setUploadMode('ai')}
-            className={`pb-3 text-xs font-bold flex items-center space-x-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
+            className={`min-h-[44px] pt-2 pb-3 px-1 text-xs font-bold flex items-center space-x-2 border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 ${
               uploadMode === 'ai'
-                ? 'border-purple-600 text-purple-700 font-black'
+                ? 'border-blue-600 text-blue-700'
                 : 'border-transparent text-slate-500 hover:text-slate-800'
             }`}
           >
-            <Sparkles className="w-4 h-4 text-purple-600" />
-            <span>AI Smart Auto-Organizer</span>
-            <span className="px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider bg-purple-100 text-purple-700 rounded-md">
-              Recommended
-            </span>
+            <Sparkles className="w-4 h-4 shrink-0" />
+            <span>Smart Auto-Organizer</span>
           </button>
 
           <button
             type="button"
             onClick={() => setUploadMode('file')}
-            className={`pb-3 text-xs font-bold flex items-center space-x-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
+            className={`min-h-[44px] pt-2 pb-3 px-1 text-xs font-bold flex items-center space-x-2 border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 ${
               uploadMode === 'file'
-                ? 'border-indigo-600 text-indigo-600'
+                ? 'border-blue-600 text-blue-700'
                 : 'border-transparent text-slate-500 hover:text-slate-800'
             }`}
           >
-            <FileSpreadsheet className="w-4 h-4" />
+            <FileSpreadsheet className="w-4 h-4 shrink-0" />
             <span>Upload File (.pdf, .csv, .xlsx)</span>
           </button>
 
           <button
             type="button"
             onClick={() => setUploadMode('paste')}
-            className={`pb-3 text-xs font-bold flex items-center space-x-2 border-b-2 transition cursor-pointer whitespace-nowrap ${
+            className={`min-h-[44px] pt-2 pb-3 px-1 text-xs font-bold flex items-center space-x-2 border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 ${
               uploadMode === 'paste'
-                ? 'border-indigo-600 text-indigo-600'
+                ? 'border-blue-600 text-blue-700'
                 : 'border-transparent text-slate-500 hover:text-slate-800'
             }`}
           >
-            <Type className="w-4 h-4" />
+            <Type className="w-4 h-4 shrink-0" />
             <span>Direct Paste from Text</span>
           </button>
         </div>
@@ -2080,7 +2946,58 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
             </div>
           ) : null}
 
+          {aiSuccessInfo.vaultFile && (
+            <div className="max-w-xl mx-auto bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <FolderOpen className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>
+                  Saved in Vault: <strong>{aiSuccessInfo.vaultFolder?.name || 'Vault'}</strong> /{' '}
+                  <strong>{aiSuccessInfo.vaultFile.name}</strong>
+                </span>
+              </div>
+              {onOpenVault && (
+                <button
+                  type="button"
+                  onClick={() => onOpenVault(aiSuccessInfo.vaultFolder?.id, aiSuccessInfo.vaultFile?.id)}
+                  className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-lg text-xs cursor-pointer"
+                >
+                  Open in Vault
+                </button>
+              )}
+            </div>
+          )}
+
+          {aiSuccessInfo.cloudSyncNote && (
+            <div className="max-w-xl mx-auto bg-amber-50 border border-amber-300 rounded-xl p-3.5 text-xs font-semibold text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-left">
+              <span>{aiSuccessInfo.cloudSyncNote}</span>
+              <button
+                type="button"
+                onClick={handleConnectGoogleAndBackup}
+                disabled={syncingCloudRecovery}
+                className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {syncingCloudRecovery ? 'Backing Up...' : 'Connect Google & Back Up to Cloud'}
+              </button>
+            </div>
+          )}
+
+          {cloudRecoverySuccess && (
+            <div className="max-w-xl mx-auto bg-emerald-50 border border-emerald-300 rounded-xl p-3 text-xs font-bold text-emerald-900">
+              {cloudRecoverySuccess}
+            </div>
+          )}
+
           <div className="flex flex-wrap justify-center items-center gap-3 pt-2">
+            {onOpenVault && (
+              <button
+                type="button"
+                onClick={() => onOpenVault(aiSuccessInfo.vaultFolder?.id, aiSuccessInfo.vaultFile?.id)}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black transition cursor-pointer flex items-center space-x-2 shadow-xs"
+              >
+                <FolderOpen className="w-4 h-4" />
+                <span>Manage in PYQ & Question Vault</span>
+              </button>
+            )}
             {onUploadComplete && (
               <button
                 type="button"
@@ -2150,6 +3067,27 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
             </div>
           )}
 
+          {importSuccessInfo.vaultFile && (
+            <div className="max-w-xl mx-auto bg-indigo-50 border border-indigo-200 rounded-xl p-3.5 text-xs text-indigo-900 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <FolderOpen className="w-4 h-4 text-indigo-700 shrink-0" />
+                <span>
+                  Saved in Vault Folder <strong>{importSuccessInfo.vaultFolder?.name || 'Vault'}</strong> as file{' '}
+                  <strong>{importSuccessInfo.vaultFile.name}</strong>
+                </span>
+              </div>
+              {onOpenVault && (
+                <button
+                  type="button"
+                  onClick={() => onOpenVault(importSuccessInfo.vaultFolder?.id, importSuccessInfo.vaultFile?.id)}
+                  className="px-3 py-1.5 bg-indigo-700 hover:bg-indigo-800 text-white font-bold rounded-lg text-xs cursor-pointer"
+                >
+                  Open & Publish to Students
+                </button>
+              )}
+            </div>
+          )}
+
           {importSuccessInfo.examName && (
             <div className="inline-block bg-emerald-50 border border-emerald-300 text-emerald-900 px-4 py-2 rounded-xl text-xs font-bold">
               Attached to Exam: <span className="underline">{importSuccessInfo.examName}</span>
@@ -2157,7 +3095,37 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
             </div>
           )}
 
+          {importSuccessInfo.cloudSyncNote && (
+            <div className="max-w-xl mx-auto bg-amber-50 border border-amber-300 rounded-xl p-3.5 text-xs font-semibold text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-left">
+              <span>{importSuccessInfo.cloudSyncNote}</span>
+              <button
+                type="button"
+                onClick={handleConnectGoogleAndBackup}
+                disabled={syncingCloudRecovery}
+                className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold text-xs cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {syncingCloudRecovery ? 'Backing Up...' : 'Connect Google & Back Up to Cloud'}
+              </button>
+            </div>
+          )}
+
+          {cloudRecoverySuccess && (
+            <div className="max-w-xl mx-auto bg-emerald-50 border border-emerald-300 rounded-xl p-3 text-xs font-bold text-emerald-900">
+              {cloudRecoverySuccess}
+            </div>
+          )}
+
           <div className="flex flex-wrap justify-center items-center gap-3">
+            {onOpenVault && (
+              <button
+                type="button"
+                onClick={() => onOpenVault(importSuccessInfo.vaultFolder?.id, importSuccessInfo.vaultFile?.id)}
+                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black transition cursor-pointer flex items-center space-x-2 shadow-xs"
+              >
+                <FolderOpen className="w-4 h-4" />
+                <span>Open PYQ & Question Vault</span>
+              </button>
+            )}
             {onUploadComplete && importSuccessInfo.examName && (
               <button
                 type="button"
@@ -2181,7 +3149,7 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
           {uploadMode === 'ai' && (
             <div className="space-y-6">
               {aiOrganizing && (
-                <div className="bg-gradient-to-br from-purple-50 via-white to-indigo-50 rounded-2xl border-2 border-purple-300 p-5 sm:p-8 text-center space-y-4 shadow-sm animate-pulse">
+                <div className="bg-gradient-to-br from-purple-50 via-white to-indigo-50 rounded-2xl border-2 border-purple-300 p-5 sm:p-8 text-center space-y-4 shadow-sm">
                   <div className="w-14 h-14 bg-purple-100 rounded-2xl flex items-center justify-center text-purple-600 mx-auto">
                     <Sparkles className="w-7 h-7 animate-spin" />
                   </div>
@@ -2240,7 +3208,7 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                       <button
                         type="button"
                         onClick={() => setAiOrganizedQuestions([])}
-                        className="px-3 py-2 text-xs font-bold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-xl transition cursor-pointer"
+                        className="min-h-[44px] px-3.5 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition cursor-pointer whitespace-nowrap"
                       >
                         Reset / Paste Again
                       </button>
@@ -2249,14 +3217,14 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                         type="button"
                         disabled={aiSaving}
                         onClick={handleSaveAllAIOrganized}
-                        className="px-4 py-2.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white text-xs font-black rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer disabled:opacity-50"
+                        className="min-h-[44px] px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer whitespace-nowrap disabled:opacity-50"
                       >
                         {aiSaving ? (
                           <span>Saving Questions...</span>
                         ) : (
                           <>
-                            <CheckSquare className="w-4 h-4" />
-                            <span>Save All {aiOrganizedQuestions.length} Questions</span>
+                            <CheckSquare className="w-4 h-4 shrink-0" />
+                            <span className="tabular-nums">Save All ({aiOrganizedQuestions.length})</span>
                           </>
                         )}
                       </button>
@@ -2338,14 +3306,14 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
                               <div className="flex flex-wrap items-center gap-2">
-                                <span className="w-6 h-6 rounded-md bg-purple-600 text-white font-black text-xs flex items-center justify-center">
+                                <span className="w-6 h-6 rounded-md bg-slate-900 text-white font-bold text-xs flex items-center justify-center tabular-nums">
                                   {qIdx + 1}
                                 </span>
 
                                 <select
                                   value={q.subject_name}
                                   onChange={(e) => handleUpdateAIQuestionField(origIdx, 'subject_name', e.target.value)}
-                                  className="text-xs font-bold bg-purple-50 text-purple-900 border border-purple-200 rounded-lg px-2 py-1 focus:ring-1 focus:ring-purple-500 min-w-0 max-w-full"
+                                  className="min-h-[38px] text-sm sm:text-xs font-bold bg-slate-50 text-slate-900 border border-slate-300 rounded-lg px-2 py-1 focus:ring-1 focus:ring-blue-500 min-w-0 max-w-full"
                                 >
                                   {subjects.map((s) => (
                                     <option key={s.id} value={s.name}>
@@ -2357,14 +3325,10 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                                   )}
                                 </select>
 
-                                <span className="text-[11px] font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md">
-                                  #{q.topic_name || 'General'}
-                                </span>
-
                                 <select
                                   value={q.difficulty}
                                   onChange={(e) => handleUpdateAIQuestionField(origIdx, 'difficulty', e.target.value)}
-                                  className={`text-[11px] font-black rounded-md px-2 py-0.5 uppercase tracking-wide border cursor-pointer min-w-0 max-w-full ${
+                                  className={`min-h-[38px] text-sm sm:text-xs font-bold rounded-lg px-2 py-1 border cursor-pointer min-w-0 max-w-full ${
                                     q.difficulty === 'easy'
                                       ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                                       : q.difficulty === 'hard'
@@ -2377,15 +3341,15 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                                   <option value="hard">Hard</option>
                                 </select>
 
-                                <span className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md">
-                                  {q.language === 'bilingual' ? 'Bilingual' : q.language === 'hi' ? 'Hindi' : 'English'}
+                                <span className="text-[11px] font-medium text-slate-500">
+                                  {q.topic_name || 'General'} · {q.language === 'bilingual' ? 'Bilingual' : q.language === 'hi' ? 'Hindi' : 'English'}
                                 </span>
                               </div>
 
                               <button
                                 type="button"
                                 onClick={() => handleDeleteAIQuestion(origIdx)}
-                                className="text-slate-400 hover:text-rose-600 p-1 rounded-md hover:bg-rose-50 transition cursor-pointer"
+                                className="min-h-[38px] min-w-[38px] flex items-center justify-center text-slate-400 hover:text-rose-600 p-1 rounded-md hover:bg-rose-50 transition cursor-pointer"
                                 title="Remove this question"
                               >
                                 <Trash2 className="w-4 h-4" />
@@ -2407,11 +3371,123 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                               )}
                             </div>
 
+                            <div className="pt-1 flex flex-wrap items-center gap-2">
+                              {!(q.image_url || aiDiagramOpenIdx === origIdx) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setAiDiagramOpenIdx(origIdx)}
+                                  className="inline-flex items-center space-x-1.5 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1 rounded-lg border border-indigo-200 transition cursor-pointer"
+                                >
+                                  <ImageIcon className="w-3.5 h-3.5" />
+                                  <span>+ Question Diagram</span>
+                                </button>
+                              )}
+
+                              {(() => {
+                                const optImgCount = ['option_a_image_url', 'option_b_image_url', 'option_c_image_url', 'option_d_image_url'].filter(
+                                  (k) => Boolean(q[k])
+                                ).length;
+                                const isOptOpen = aiOptionDiagramOpenIdx === origIdx;
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => setAiOptionDiagramOpenIdx(isOptOpen ? null : origIdx)}
+                                    className={`inline-flex items-center space-x-1.5 text-[11px] font-bold px-2.5 py-1 rounded-lg border transition cursor-pointer ${
+                                      optImgCount > 0 || isOptOpen
+                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    <ImageIcon className="w-3.5 h-3.5" />
+                                    <span>
+                                      {isOptOpen
+                                        ? 'Done Option Images'
+                                        : optImgCount > 0
+                                        ? `Option A–D Images (${optImgCount}/4)`
+                                        : '+ Option A–D Images (Image-Only Allowed)'}
+                                    </span>
+                                  </button>
+                                );
+                              })()}
+                            </div>
+
+                            {(q.image_url || aiDiagramOpenIdx === origIdx) && (
+                              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                                <DriveImageUploader
+                                  compact
+                                  label="Question Diagram / Image"
+                                  value={q.image_url || ''}
+                                  onChange={(url) => handleUpdateAIQuestionField(origIdx, 'image_url', url)}
+                                  examName={resolveActiveExamName()}
+                                  subjectName={q.subject_name || currentSelectedSubject?.name}
+                                />
+                                {!q.image_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setAiDiagramOpenIdx(null)}
+                                    className="text-[11px] font-bold text-slate-500 hover:text-slate-700 cursor-pointer"
+                                  >
+                                    Hide question diagram uploader
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {aiOptionDiagramOpenIdx === origIdx && (
+                              <div className="p-3 bg-slate-50 border border-indigo-200 rounded-xl space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-[11px] font-bold text-indigo-900">
+                                    Upload Option A–D Images (leave text blank for image-only options)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setAiOptionDiagramOpenIdx(null)}
+                                    className="text-[11px] font-bold text-slate-500 hover:text-slate-700 cursor-pointer"
+                                  >
+                                    Close
+                                  </button>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                  {(['A', 'B', 'C', 'D'] as const).map((optKey) => {
+                                    const lower = optKey.toLowerCase();
+                                    const imgField = `option_${lower}_image_url`;
+                                    const textField = `option_${lower}_en`;
+                                    return (
+                                      <div key={optKey} className="bg-white p-2.5 rounded-xl border border-slate-200 space-y-2">
+                                        <DriveImageUploader
+                                          compact
+                                          label={`Option ${optKey} Image`}
+                                          value={q[imgField] || ''}
+                                          onChange={(url) => {
+                                            handleUpdateAIQuestionField(origIdx, imgField, url);
+                                            if (url && q[textField] === `Option ${optKey}`) {
+                                              handleUpdateAIQuestionField(origIdx, textField, '');
+                                            }
+                                          }}
+                                          examName={resolveActiveExamName()}
+                                          subjectName={q.subject_name || currentSelectedSubject?.name}
+                                        />
+                                        <input
+                                          type="text"
+                                          value={q[textField] || ''}
+                                          onChange={(e) => handleUpdateAIQuestionField(origIdx, textField, e.target.value)}
+                                          placeholder={`Option ${optKey} text (optional if image uploaded)`}
+                                          className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-[11px] bg-slate-50 focus:bg-white focus:ring-1 focus:ring-indigo-500 outline-hidden"
+                                        />
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                               {(['A', 'B', 'C', 'D'] as const).map((optKey) => {
                                 const isCorrect = q.correct_answer === optKey;
-                                const enVal = q[`option_${optKey.toLowerCase()}_en` as keyof typeof q] || '';
-                                const hiVal = q[`option_${optKey.toLowerCase()}_hi` as keyof typeof q] || '';
+                                const lower = optKey.toLowerCase();
+                                const enVal = q[`option_${lower}_en` as keyof typeof q] || '';
+                                const hiVal = q[`option_${lower}_hi` as keyof typeof q] || '';
+                                const optImgVal = q[`option_${lower}_image_url` as keyof typeof q] || '';
 
                                 return (
                                   <div
@@ -2432,10 +3508,22 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                                     >
                                       {optKey}
                                     </span>
-                                    <div className="flex-1 min-w-0">
-                                      {enVal && <p className="text-slate-800 font-medium truncate">{String(enVal)}</p>}
+                                    <div className="flex-1 min-w-0 space-y-1">
+                                      {enVal ? (
+                                        <p className="text-slate-800 font-medium truncate">{String(enVal)}</p>
+                                      ) : optImgVal ? (
+                                        <p className="text-[10px] font-bold text-indigo-700 uppercase tracking-wider">Image Option</p>
+                                      ) : null}
                                       {hiVal && hiVal !== enVal && (
                                         <p className="text-slate-600 text-[11px] truncate">{String(hiVal)}</p>
+                                      )}
+                                      {optImgVal && (
+                                        <SafeImage
+                                          src={String(optImgVal)}
+                                          alt={`Option ${optKey} Diagram`}
+                                          className="max-h-16 rounded-lg border border-slate-200 bg-white p-0.5 object-contain"
+                                          fallbackLabel={`Option ${optKey}`}
+                                        />
                                       )}
                                     </div>
                                     {isCorrect && (
@@ -2495,27 +3583,27 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                       type="button"
                       disabled={aiSaving || (destinationMode === 'attach_existing_exam' && !selectedExamId)}
                       onClick={handleSaveAllAIOrganized}
-                      className="px-6 py-3 bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-600 hover:from-indigo-700 hover:to-pink-700 text-white text-xs font-black rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer disabled:opacity-50"
+                      className="min-h-[44px] px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-2 transition cursor-pointer whitespace-nowrap disabled:opacity-50"
                     >
                       {aiSaving ? (
                         <span className="flex items-center space-x-2">
                           <Sparkles className="w-4 h-4 animate-spin" />
-                          <span>Saving & Organizing...</span>
+                          <span>Saving &amp; Organizing...</span>
                         </span>
                       ) : destinationMode === 'create_new_exam' ? (
                         <>
-                          <Trophy className="w-4 h-4" />
-                          <span>Create Exam & Save All {aiOrganizedQuestions.length} Questions</span>
+                          <Trophy className="w-4 h-4 shrink-0" />
+                          <span className="tabular-nums">Create Exam &amp; Save ({aiOrganizedQuestions.length})</span>
                         </>
                       ) : destinationMode === 'attach_existing_exam' ? (
                         <>
-                          <CheckSquare className="w-4 h-4" />
-                          <span>Save & Attach to Exam</span>
+                          <CheckSquare className="w-4 h-4 shrink-0" />
+                          <span>Save &amp; Attach to Exam</span>
                         </>
                       ) : (
                         <>
-                          <Layers className="w-4 h-4" />
-                          <span>Save to Question Bank Only</span>
+                          <Layers className="w-4 h-4 shrink-0" />
+                          <span>Save to Question Bank</span>
                         </>
                       )}
                     </button>
@@ -2531,25 +3619,25 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                   }}
                   onDragLeave={() => setIsDraggingFile(false)}
                   onDrop={handleDropFile}
-                  className={`bg-gradient-to-br from-purple-50/70 via-white to-indigo-50/60 rounded-2xl border p-4 sm:p-6 space-y-4 shadow-2xs transition ${
-                    isDraggingFile ? 'border-purple-500 ring-2 ring-purple-300' : 'border-purple-200'
+                  className={`bg-white rounded-2xl border p-4 sm:p-6 space-y-4 shadow-2xs transition ${
+                    isDraggingFile ? 'border-blue-500 ring-2 ring-blue-200' : 'border-slate-200'
                   }`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
-                      <h3 className="font-black text-sm text-slate-900 flex items-center space-x-2">
-                        <Wand2 className="w-4 h-4 text-purple-600" />
-                        <span>AI Smart Question Organizer (Gemini 4 Hydrogen)</span>
+                      <h3 className="font-display font-bold text-sm sm:text-base text-slate-900 flex items-center space-x-2">
+                        <Wand2 className="w-4 h-4 text-blue-600 shrink-0" />
+                        <span>Smart Question Organizer</span>
                       </h3>
-                      <p className="text-xs text-slate-600 mt-0.5">
-                        Paste questions in any format OR upload/drop a <strong>.csv, .xlsx, .pdf, or .json</strong> file directly here.
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Paste questions in any format or drop a <strong>.csv, .xlsx, .pdf, or .json</strong> file here.
                       </p>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <label className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl flex items-center space-x-1.5 transition cursor-pointer shadow-2xs">
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>Upload CSV / PDF File</span>
+                    <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
+                      <label className="min-h-[44px] px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl flex items-center justify-center space-x-1.5 transition cursor-pointer shadow-2xs whitespace-nowrap">
+                        <Upload className="w-3.5 h-3.5 shrink-0" />
+                        <span>Upload File</span>
                         <input
                           type="file"
                           accept=".csv, .xlsx, .xls, .pdf, .json, .txt, application/pdf"
@@ -2561,10 +3649,10 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                       <button
                         type="button"
                         onClick={loadSampleDiverseMockQuestions}
-                        className="px-3 py-1.5 bg-purple-100 hover:bg-purple-200 text-purple-800 text-xs font-bold rounded-xl flex items-center space-x-1.5 transition cursor-pointer"
+                        className="min-h-[44px] px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-xl flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap"
                       >
-                        <Sparkles className="w-3.5 h-3.5 text-purple-600" />
-                        <span>Load Sample Diverse Questions</span>
+                        <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <span>Sample Set</span>
                       </button>
                     </div>
                   </div>
@@ -2572,24 +3660,24 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                   <textarea
                     value={aiInputText}
                     onChange={(e) => setAiInputText(e.target.value)}
-                    placeholder={`Paste questions in any format here (Text, CSV, or JSON) — or click "Upload CSV / PDF File" above...\n\nExample:\n1. The cost price of an item is ₹400 and selling price is ₹500. Find profit %.\nA) 20%\nB) 25%\nC) 30%\nD) 15%\nAnswer: B`}
-                    rows={11}
-                    className="w-full p-4 text-xs font-mono border border-purple-200 rounded-xl focus:ring-2 focus:ring-purple-500 focus:border-purple-500 bg-white shadow-2xs"
+                    placeholder={`Paste questions in any format here (Text, CSV, or JSON) — or click "Upload File" above...\n\nExample:\n1. The cost price of an item is ₹400 and selling price is ₹500. Find profit %.\nA) 20%\nB) 25%\nC) 30%\nD) 15%\nAnswer: B`}
+                    rows={10}
+                    className="w-full p-3.5 text-sm sm:text-xs font-mono border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-slate-50/40"
                   />
 
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-                    <span className="text-[11px] text-slate-500 font-medium">
-                      {aiInputText ? `${aiInputText.split('\n').length} lines entered` : 'Supports English, Hindi, and Bilingual text in any order'}
+                    <span className="text-[11px] text-slate-500 font-medium tabular-nums">
+                      {aiInputText ? `${aiInputText.split('\n').length} lines entered` : 'Supports English, Hindi, and Bilingual text'}
                     </span>
 
                     <button
                       type="button"
                       disabled={aiOrganizing || !aiInputText.trim()}
                       onClick={() => handleRunAIOrganize()}
-                      className="w-full sm:w-auto px-6 py-3 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white text-xs font-black rounded-xl shadow-xs flex items-center justify-center space-x-2 transition cursor-pointer disabled:opacity-50"
+                      className="min-h-[44px] w-full sm:w-auto px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-2 transition cursor-pointer whitespace-nowrap disabled:opacity-50"
                     >
-                      <Sparkles className="w-4 h-4 text-purple-200" />
-                      <span>AI Auto-Organize & Classify Questions</span>
+                      <Sparkles className="w-4 h-4 shrink-0" />
+                      <span>Auto-Organize &amp; Classify</span>
                     </button>
                   </div>
                 </div>
@@ -2619,8 +3707,8 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
               <p className="text-xs text-slate-500 max-w-sm mx-auto mb-1">
                 Upload PDF question papers (AI OCR), CSV/Excel sheets, or JSON files. Columns &amp; percentages/fractions are auto-detected.
               </p>
-              <p className="text-[11px] text-blue-700 bg-blue-50/80 px-3 py-1.5 rounded-xl border border-blue-200 inline-block max-w-md mx-auto mb-4 font-medium">
-                <strong>Diagrams / Images:</strong> Supports <code className="font-mono bg-white px-1 py-0.5 rounded border border-blue-200">image_url</code> HTTPS links &amp; embedded SVG/PNG diagrams (auto-uploads to Google Drive when connected).
+              <p className="text-[11px] text-blue-700 bg-blue-50/80 px-3 py-1.5 rounded-xl border border-blue-200 inline-block max-w-lg mx-auto mb-4 font-medium">
+                <strong>Diagrams / Option Images:</strong> Supports <code className="font-mono bg-white px-1 py-0.5 rounded border border-blue-200">image_url</code> &amp; <code className="font-mono bg-white px-1 py-0.5 rounded border border-blue-200">option_a_image_url..d</code> (leave option text blank for image-only options, or attach right in preview).
               </p>
 
               <input
@@ -2653,10 +3741,10 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                       type="button"
                       disabled={aiOrganizing}
                       onClick={() => handleRunAIOrganize(undefined, parsedRows)}
-                      className="px-4 py-2 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white text-xs font-black rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer"
+                      className="min-h-[44px] px-4 py-2 bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer whitespace-nowrap"
                     >
-                      <Sparkles className="w-3.5 h-3.5 text-purple-200" />
-                      <span>Let AI Auto-Organize This File ({parsedRows.length} Questions)</span>
+                      <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                      <span className="tabular-nums">Auto-Organize File ({parsedRows.length} Qs)</span>
                     </button>
                   )}
                 </div>
@@ -2668,8 +3756,8 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
             <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-6 space-y-4 shadow-2xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="font-extrabold text-sm text-slate-900 flex items-center space-x-2">
-                    <Bot className="w-4 h-4 text-emerald-600" />
+                  <h3 className="font-display font-bold text-sm text-slate-900 flex items-center space-x-2">
+                    <Bot className="w-4 h-4 text-emerald-600 shrink-0" />
                     <span>Paste Questions Directly from Text</span>
                   </h3>
                   <p className="text-xs text-slate-500">
@@ -2681,19 +3769,19 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                   <button
                     type="button"
                     onClick={loadSampleChatGPTText}
-                    className="text-xs font-bold text-indigo-700 bg-indigo-50 px-3 py-1.5 rounded-lg border border-indigo-200 hover:bg-indigo-100 flex items-center space-x-1 cursor-pointer"
+                    className="min-h-[40px] text-xs font-bold text-blue-700 bg-blue-50 px-3 py-1.5 rounded-lg border border-blue-200 hover:bg-blue-100 flex items-center space-x-1 cursor-pointer whitespace-nowrap"
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                    <span>Load Sample Questions</span>
+                    <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>Sample Questions</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setShowPromptModal(true)}
-                    className="text-xs font-bold text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-lg border border-emerald-200 hover:bg-emerald-100 flex items-center space-x-1 cursor-pointer"
+                    className="min-h-[40px] text-xs font-bold text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-lg border border-emerald-200 hover:bg-emerald-100 flex items-center space-x-1 cursor-pointer whitespace-nowrap"
                   >
-                    <Bot className="w-3.5 h-3.5" />
-                    <span>Copy Multi-Subject Prompt</span>
+                    <Bot className="w-3.5 h-3.5 shrink-0" />
+                    <span>Multi-Subject Prompt</span>
                   </button>
                 </div>
               </div>
@@ -2703,37 +3791,37 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                 onChange={(e) => setPastedText(e.target.value)}
                 placeholder={`Example multi-subject format:\n\n1. What is the powerhouse of the cell?\nA) Mitochondria\nB) Ribosome\nC) Nucleus\nD) Golgi\nAnswer: A\nSubject: General Science\nExplanation: Produces ATP.`}
                 rows={10}
-                className="w-full p-4 text-xs font-mono border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-slate-50/50"
+                className="w-full p-3.5 text-sm sm:text-xs font-mono border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-slate-50/50"
               />
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <span className="text-[11px] text-slate-500">
+                <span className="text-[11px] text-slate-500 tabular-nums">
                   {pastedText ? `${pastedText.split('\n').length} lines pasted` : 'Paste your questions here'}
                 </span>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={aiOrganizing || !pastedText.trim()}
                     onClick={() => handleRunAIOrganize(pastedText)}
-                    className="px-4 py-2.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white text-xs font-black rounded-xl shadow-xs flex items-center space-x-1.5 transition cursor-pointer disabled:opacity-50"
+                    className="min-h-[44px] px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap disabled:opacity-50"
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-purple-200" />
-                    <span>AI Auto-Organize This</span>
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                    <span>Auto-Organize Text</span>
                   </button>
 
                   <button
                     type="button"
                     disabled={validating || !pastedText.trim()}
                     onClick={handleParsePastedText}
-                    className="px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer disabled:opacity-50"
+                    className="min-h-[44px] px-4 py-2 bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-2 transition cursor-pointer whitespace-nowrap disabled:opacity-50"
                   >
                     {validating ? (
                       <span>Parsing Questions...</span>
                     ) : (
                       <>
-                        <FileText className="w-4 h-4" />
-                        <span>Classic Parse & Preview</span>
+                        <FileText className="w-4 h-4 shrink-0" />
+                        <span>Parse &amp; Preview</span>
                       </>
                     )}
                   </button>
@@ -2901,14 +3989,165 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                       })}
                     </div>
 
-                    <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-[340px]">
-                      <table className="w-full min-w-[640px] text-left text-xs">
+                    {/* Mobile Preview Cards (< md) */}
+                    <div className="md:hidden space-y-2.5 max-h-[420px] overflow-y-auto pr-0.5">
+                      {filteredPreview.map((row: any, idx: number) => {
+                        const globalRowIdx = row.rowIndex !== undefined ? row.rowIndex : idx;
+                        const questionStatement =
+                          row.q_en || row.question_en || row.q_hi || row.question_hi || 'Untitled Question';
+                        const correctKey = row.correct || row.correct_answer || '';
+                        return (
+                          <div
+                            key={idx}
+                            className={`p-3 rounded-xl border space-y-2.5 ${
+                              row.valid === false
+                                ? 'bg-rose-50/50 border-rose-200'
+                                : 'bg-white border-slate-200'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                <span className="font-mono font-bold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
+                                  #{idx + 1}
+                                </span>
+                                {correctKey ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">
+                                    Ans: {correctKey}
+                                  </span>
+                                ) : (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold">
+                                    Invalid Key
+                                  </span>
+                                )}
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 capitalize font-semibold">
+                                  {row.difficulty || 'medium'}
+                                </span>
+                                <span className="font-bold text-slate-600 tabular-nums">
+                                  +{row.marks ?? 1} / -{row.negative_marks ?? 0.25}
+                                </span>
+                                {row.is_duplicate && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold">
+                                    Duplicate
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <p className="text-xs font-semibold text-slate-800 line-clamp-3 leading-relaxed">
+                              {questionStatement}
+                            </p>
+
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                                Assigned Subject
+                              </label>
+                              <select
+                                value={row.subId || subjects[0]?.id}
+                                onChange={(e) => handlePreviewChangeSubject(globalRowIdx, e.target.value)}
+                                className="w-full min-h-[42px] px-2.5 py-1.5 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                              >
+                                {subjects.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="pt-1 space-y-2">
+                              {(() => {
+                                const optImgCount = [
+                                  row.option_a_image_url,
+                                  row.option_b_image_url,
+                                  row.option_c_image_url,
+                                  row.option_d_image_url,
+                                ].filter(Boolean).length;
+                                const isOpen = previewDiagramOpenIdx === globalRowIdx;
+                                return (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewDiagramOpenIdx(isOpen ? null : globalRowIdx)}
+                                      className={`inline-flex items-center space-x-1.5 text-[11px] font-bold px-2.5 py-1.5 rounded-lg border cursor-pointer ${
+                                        row.image_url || optImgCount > 0
+                                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                          : 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+                                      }`}
+                                    >
+                                      <ImageIcon className="w-3.5 h-3.5" />
+                                      <span>
+                                        {isOpen
+                                          ? 'Done Images'
+                                          : row.image_url || optImgCount > 0
+                                          ? `Edit Images (Q:${row.image_url ? '1' : '0'} · Opts:${optImgCount}/4)`
+                                          : '+ Question & Option A–D Images'}
+                                      </span>
+                                    </button>
+
+                                    {isOpen && (
+                                      <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                                        <DriveImageUploader
+                                          compact
+                                          label="Question Diagram"
+                                          value={row.image_url || ''}
+                                          onChange={(url) => handlePreviewChangeImage(globalRowIdx, url, 'image_url')}
+                                          examName={resolveActiveExamName()}
+                                          subjectName={row.subjectName || currentSelectedSubject?.name}
+                                        />
+                                        <div className="pt-2 border-t border-slate-200 space-y-2">
+                                          <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                                            Option A–D Images (text optional for image-only options)
+                                          </span>
+                                          {(['A', 'B', 'C', 'D'] as const).map((optLetter) => {
+                                            const lower = optLetter.toLowerCase() as 'a' | 'b' | 'c' | 'd';
+                                            const imgField = `option_${lower}_image_url` as
+                                              | 'option_a_image_url'
+                                              | 'option_b_image_url'
+                                              | 'option_c_image_url'
+                                              | 'option_d_image_url';
+                                            const textVal = row[`option_${lower}_en`] ?? '';
+                                            return (
+                                              <div key={optLetter} className="bg-white p-2 rounded-lg border border-slate-200 space-y-1.5">
+                                                <DriveImageUploader
+                                                  compact
+                                                  label={`Option ${optLetter} Image`}
+                                                  value={row[imgField] || ''}
+                                                  onChange={(url) => handlePreviewChangeImage(globalRowIdx, url, imgField)}
+                                                  examName={resolveActiveExamName()}
+                                                  subjectName={row.subjectName || currentSelectedSubject?.name}
+                                                />
+                                                <input
+                                                  type="text"
+                                                  value={textVal}
+                                                  onChange={(e) => handlePreviewChangeOptionText(globalRowIdx, lower, e.target.value)}
+                                                  placeholder={`Option ${optLetter} text (leave empty for image-only)`}
+                                                  className="w-full px-2 py-1 border border-slate-200 rounded text-[11px] bg-slate-50 focus:bg-white"
+                                                />
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </>
+                                );
+                              })()}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Desktop Table (>= md) */}
+                    <div className="hidden md:block border border-slate-200 rounded-xl overflow-x-auto max-h-[520px]">
+                      <table className="w-full min-w-[680px] text-left text-xs">
                         <thead className="bg-slate-50 text-slate-600 text-[11px] font-bold border-b border-slate-200 sticky top-0 z-10 shadow-2xs">
                           <tr>
                             <th className="p-2.5">#</th>
                             <th className="p-2.5">Question Statement</th>
                             <th className="p-2.5">Key</th>
                             <th className="p-2.5">Assigned Subject</th>
+                            <th className="p-2.5">Q &amp; Option Images</th>
                             <th className="p-2.5">Difficulty</th>
                             <th className="p-2.5">Marks</th>
                           </tr>
@@ -2917,60 +4156,145 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                           {filteredPreview.map((row: any, idx: number) => {
                             const globalRowIdx = row.rowIndex !== undefined ? row.rowIndex : idx;
                             const questionStatement =
-                              row.q_en || row.question_en || row.q_hi || row.question_hi || 'Untitled Question';
+                              row.q_en || row.question_en || row.q_hi || row.question_hi || (row.image_url ? 'Diagram Question' : 'Untitled Question');
                             const correctKey = row.correct || row.correct_answer || '';
+                            const isEditingDiagram = previewDiagramOpenIdx === globalRowIdx;
+                            const optImgCount = [
+                              row.option_a_image_url,
+                              row.option_b_image_url,
+                              row.option_c_image_url,
+                              row.option_d_image_url,
+                            ].filter(Boolean).length;
                             return (
-                              <tr key={idx} className={`hover:bg-slate-50 ${row.valid === false ? 'bg-rose-50/40' : ''}`}>
-                                <td className="p-2.5 font-mono text-slate-400 text-[11px]">{idx + 1}</td>
-                                <td className="p-2.5 font-semibold text-slate-800 max-w-sm">
-                                  <div className="flex items-center space-x-2">
-                                    <span className="truncate">{questionStatement}</span>
-                                    {row.is_duplicate && (
-                                      <span className="shrink-0 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
-                                        Duplicate
+                              <React.Fragment key={idx}>
+                                <tr className={`hover:bg-slate-50 ${row.valid === false ? 'bg-rose-50/40' : ''}`}>
+                                  <td className="p-2.5 font-mono text-slate-400 text-[11px]">{idx + 1}</td>
+                                  <td className="p-2.5 font-semibold text-slate-800 max-w-sm">
+                                    <div className="flex items-center space-x-2">
+                                      <span className="truncate">{questionStatement}</span>
+                                      {row.is_duplicate && (
+                                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
+                                          Duplicate
+                                        </span>
+                                      )}
+                                      {row.image_url && (
+                                        <span className="shrink-0 inline-flex items-center space-x-1 px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-bold">
+                                          <SafeImage
+                                            src={row.image_url}
+                                            alt="Diagram"
+                                            className="w-5 h-5 object-contain rounded-xs bg-white"
+                                            fallbackLabel="Img"
+                                          />
+                                          <span>Q Img</span>
+                                        </span>
+                                      )}
+                                      {optImgCount > 0 && (
+                                        <span className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
+                                          {optImgCount} Opt Img{optImgCount > 1 ? 's' : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="p-2.5">
+                                    {correctKey ? (
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[10px]">
+                                        {correctKey}
+                                      </span>
+                                    ) : (
+                                      <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold text-[10px]">
+                                        Invalid
                                       </span>
                                     )}
-                                    {row.image_url && (
-                                      <span className="shrink-0 inline-flex items-center space-x-1 px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-bold">
-                                        <SafeImage
-                                          src={row.image_url}
-                                          alt="Diagram"
-                                          className="w-5 h-5 object-contain rounded-xs bg-white"
-                                          fallbackLabel="Img"
-                                        />
-                                        <span>Diagram</span>
+                                  </td>
+                                  <td className="p-2.5">
+                                    <select
+                                      value={row.subId || subjects[0]?.id}
+                                      onChange={(e) => handlePreviewChangeSubject(globalRowIdx, e.target.value)}
+                                      className="px-2 py-1 border border-slate-300 rounded-lg text-xs bg-white font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                                      title="Change subject for this question"
+                                    >
+                                      {subjects.map((s) => (
+                                        <option key={s.id} value={s.id}>
+                                          {s.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </td>
+                                  <td className="p-2.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setPreviewDiagramOpenIdx(isEditingDiagram ? null : globalRowIdx)
+                                      }
+                                      className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer whitespace-nowrap ${
+                                        row.image_url || optImgCount > 0
+                                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                                          : 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+                                      }`}
+                                    >
+                                      <ImageIcon className="w-3 h-3" />
+                                      <span>
+                                        {isEditingDiagram
+                                          ? 'Done'
+                                          : row.image_url || optImgCount > 0
+                                          ? `Edit (${row.image_url ? 'Q' : ''}${row.image_url && optImgCount ? '+' : ''}${optImgCount ? `${optImgCount} Opt` : ''})`
+                                          : '+ Q & Opt Images'}
                                       </span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="p-2.5">
-                                  {correctKey ? (
-                                    <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[10px]">
-                                      {correctKey}
-                                    </span>
-                                  ) : (
-                                    <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold text-[10px]">
-                                      Invalid
-                                    </span>
-                                  )}
-                                </td>
-                                <td className="p-2.5">
-                                  <select
-                                    value={row.subId || subjects[0]?.id}
-                                    onChange={(e) => handlePreviewChangeSubject(globalRowIdx, e.target.value)}
-                                    className="px-2 py-1 border border-slate-300 rounded-lg text-xs bg-white font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500"
-                                    title="Change subject for this question"
-                                  >
-                                    {subjects.map((s) => (
-                                      <option key={s.id} value={s.id}>
-                                        {s.name}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </td>
-                                <td className="p-2.5 text-slate-600 capitalize text-[11px]">{row.difficulty || 'medium'}</td>
-                                <td className="p-2.5 font-bold text-slate-700 text-[11px]">+{row.marks ?? 1} / -{row.negative_marks ?? 0.25}</td>
-                              </tr>
+                                    </button>
+                                  </td>
+                                  <td className="p-2.5 text-slate-600 capitalize text-[11px]">{row.difficulty || 'medium'}</td>
+                                  <td className="p-2.5 font-bold text-slate-700 text-[11px]">+{row.marks ?? 1} / -{row.negative_marks ?? 0.25}</td>
+                                </tr>
+                                {isEditingDiagram && (
+                                  <tr className="bg-slate-50/80">
+                                    <td colSpan={7} className="p-3.5 border-t border-slate-200 space-y-3">
+                                      <DriveImageUploader
+                                        compact
+                                        label={`Question Diagram for #${idx + 1}`}
+                                        value={row.image_url || ''}
+                                        onChange={(url) => handlePreviewChangeImage(globalRowIdx, url, 'image_url')}
+                                        examName={resolveActiveExamName()}
+                                        subjectName={row.subjectName || currentSelectedSubject?.name}
+                                      />
+                                      <div className="pt-2 border-t border-slate-200">
+                                        <p className="text-[11px] font-bold text-slate-700 mb-2">
+                                          Option A–D Images (leave option text blank if option is Image-Only)
+                                        </p>
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                          {(['A', 'B', 'C', 'D'] as const).map((optLetter) => {
+                                            const lower = optLetter.toLowerCase() as 'a' | 'b' | 'c' | 'd';
+                                            const imgField = `option_${lower}_image_url` as
+                                              | 'option_a_image_url'
+                                              | 'option_b_image_url'
+                                              | 'option_c_image_url'
+                                              | 'option_d_image_url';
+                                            const textVal = row[`option_${lower}_en`] ?? '';
+                                            return (
+                                              <div key={optLetter} className="bg-white p-2.5 rounded-xl border border-slate-200 space-y-2">
+                                                <DriveImageUploader
+                                                  compact
+                                                  label={`Option ${optLetter} Image`}
+                                                  value={row[imgField] || ''}
+                                                  onChange={(url) => handlePreviewChangeImage(globalRowIdx, url, imgField)}
+                                                  examName={resolveActiveExamName()}
+                                                  subjectName={row.subjectName || currentSelectedSubject?.name}
+                                                />
+                                                <input
+                                                  type="text"
+                                                  value={textVal}
+                                                  onChange={(e) => handlePreviewChangeOptionText(globalRowIdx, lower, e.target.value)}
+                                                  placeholder={`Option ${optLetter} text (optional for image-only)`}
+                                                  className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-[11px] bg-slate-50 focus:bg-white focus:ring-1 focus:ring-indigo-500 outline-hidden"
+                                                />
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </React.Fragment>
                             );
                           })}
                         </tbody>
@@ -2980,11 +4304,11 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                 );
               })()}
 
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={resetAll}
-                  className="px-4 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="min-h-[44px] w-full sm:w-auto px-4 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
                 >
                   Cancel / Clear
                 </button>
@@ -3002,24 +4326,24 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
                         (destinationMode === 'attach_existing_exam' && !selectedExamId)
                       }
                       onClick={handleConfirmImport}
-                      className="w-full sm:w-auto px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer disabled:opacity-50"
+                      className="min-h-[44px] w-full sm:w-auto px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-sm flex items-center justify-center space-x-2 transition cursor-pointer whitespace-nowrap disabled:opacity-50"
                     >
                       {importing ? (
                         <span>{driveSyncProgress || 'Importing & Processing...'}</span>
                       ) : destinationMode === 'create_new_exam' ? (
                         <>
-                          <Trophy className="w-4 h-4" />
-                          <span>Create New Exam & Import {attachableCount} Questions</span>
+                          <Trophy className="w-4 h-4 shrink-0" />
+                          <span className="tabular-nums">Create Exam &amp; Import {attachableCount} Qs</span>
                         </>
                       ) : destinationMode === 'attach_existing_exam' ? (
                         <>
-                          <Check className="w-4 h-4" />
-                          <span>Import {attachableCount} Questions & Attach to "{currentSelectedExam?.name || 'Selected Exam'}"</span>
+                          <Check className="w-4 h-4 shrink-0" />
+                          <span className="tabular-nums truncate max-w-[260px] sm:max-w-none">Import {attachableCount} Qs to {currentSelectedExam?.name || 'Exam'}</span>
                         </>
                       ) : (
                         <>
-                          <Check className="w-4 h-4" />
-                          <span>Import {validationResult.validCount} Questions to Question Bank</span>
+                          <Check className="w-4 h-4 shrink-0" />
+                          <span className="tabular-nums">Import {validationResult.validCount} Qs to Bank</span>
                         </>
                       )}
                     </button>
@@ -3034,17 +4358,17 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
       {/* 6. MULTI-SUBJECT PROMPT MODAL */}
       {showPromptModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-2xl max-w-xl w-full p-4 sm:p-6 max-h-[90vh] overflow-y-auto space-y-4 shadow-xl border border-slate-200">
+          <div className="bg-white rounded-2xl max-w-xl w-full p-4 sm:p-6 max-h-[92dvh] overflow-y-auto space-y-4 shadow-xl border border-slate-200 pb-safe">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center space-x-2">
-                <Bot className="w-5 h-5 text-emerald-600" />
-                <h3 className="font-extrabold text-base text-slate-900">
+                <Bot className="w-5 h-5 text-emerald-600 shrink-0" />
+                <h3 className="font-display font-bold text-base text-slate-900">
                   Multi-Subject Prompt Generator
                 </h3>
               </div>
               <button
                 onClick={() => setShowPromptModal(false)}
-                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg cursor-pointer"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-600 p-1 rounded-lg cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -3058,18 +4382,18 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
               <button
                 type="button"
                 onClick={() => setPromptFormat('list')}
-                className={`flex-1 py-1.5 rounded-lg transition cursor-pointer ${
+                className={`min-h-[40px] flex-1 py-1.5 px-2 rounded-lg transition cursor-pointer whitespace-nowrap ${
                   promptFormat === 'list'
                     ? 'bg-white text-emerald-800 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Clean Numbered Format (Recommended)
+                Numbered Format
               </button>
               <button
                 type="button"
                 onClick={() => setPromptFormat('csv')}
-                className={`flex-1 py-1.5 rounded-lg transition cursor-pointer ${
+                className={`min-h-[40px] flex-1 py-1.5 px-2 rounded-lg transition cursor-pointer whitespace-nowrap ${
                   promptFormat === 'csv'
                     ? 'bg-white text-emerald-800 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -3084,32 +4408,32 @@ Explanation: 3x = 45 - 15 = 30 => x = 10.`;
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-              <span className="text-[11px] text-slate-500">
+              <span className="text-[11px] text-slate-500 tabular-nums">
                 Total: <strong>{totalPlannedQuestions} Qs</strong> across{' '}
                 <strong>{subjectPlans.filter((p) => p.enabled).length} subjects</strong>
               </span>
 
-              <div className="flex items-center space-x-2">
+              <div className="flex items-center space-x-2 w-full sm:w-auto justify-end">
                 <button
                   type="button"
                   onClick={() => setShowPromptModal(false)}
-                  className="px-3 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer border border-slate-200 whitespace-nowrap"
                 >
                   Close
                 </button>
                 <button
                   type="button"
                   onClick={copyPromptToClipboard}
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl flex items-center space-x-1.5 transition shadow-xs cursor-pointer"
+                  className="min-h-[44px] px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl flex items-center space-x-1.5 transition shadow-xs cursor-pointer whitespace-nowrap"
                 >
                   {copiedPrompt ? (
                     <>
-                      <Check className="w-4 h-4 text-white" />
-                      <span>Copied to Clipboard!</span>
+                      <Check className="w-4 h-4 text-white shrink-0" />
+                      <span>Copied!</span>
                     </>
                   ) : (
                     <>
-                      <Clipboard className="w-4 h-4" />
+                      <Clipboard className="w-4 h-4 shrink-0" />
                       <span>Copy Prompt</span>
                     </>
                   )}

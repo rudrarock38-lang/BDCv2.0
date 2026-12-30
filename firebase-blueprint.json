@@ -58,7 +58,27 @@
         "difficulty": { "type": "string" },
         "marks": { "type": "number" },
         "negative_marks": { "type": "number" },
-        "explanation": { "type": "string" }
+        "explanation": { "type": "string" },
+        "image_url": { "type": "string" },
+        "option_a_image_url": { "type": "string" },
+        "option_b_image_url": { "type": "string" },
+        "option_c_image_url": { "type": "string" },
+        "option_d_image_url": { "type": "string" },
+        "solution_image_url": { "type": "string" },
+        "image_drive_file_id": { "type": "string" },
+        "option_a_drive_file_id": { "type": "string" },
+        "option_b_drive_file_id": { "type": "string" },
+        "option_c_drive_file_id": { "type": "string" },
+        "option_d_drive_file_id": { "type": "string" },
+        "solution_drive_file_id": { "type": "string" },
+        "source_document_id": { "type": "string" },
+        "original_filename": { "type": "string" },
+        "source_document_drive_id": { "type": "string" },
+        "source_page_number": { "type": "number" },
+        "question_origin_category": { "type": "string", "enum": ["original_pyq", "modified_pyq", "ai_predicted", "manual"] },
+        "exam_pattern_id": { "type": "string" },
+        "translation_status": { "type": "string" },
+        "parent_question_id": { "type": "string" }
       },
       "required": ["id", "question_en", "correct_answer"]
     },
@@ -69,6 +89,13 @@
       "properties": {
         "id": { "type": "string" },
         "name": { "type": "string" },
+        "exam_category": { "type": "string" },
+        "exam_type": { "type": "string" },
+        "sub_exam": { "type": "string" },
+        "pyq_year": { "type": "string" },
+        "exam_date": { "type": "string" },
+        "shift": { "type": "string" },
+        "tier": { "type": "string" },
         "description": { "type": "string" },
         "subject_id": { "type": "string" },
         "total_questions": { "type": "number" },
@@ -77,6 +104,9 @@
         "positive_marks": { "type": "number" },
         "negative_marks": { "type": "number" },
         "status": { "type": "string" },
+        "start_datetime": { "type": "string" },
+        "end_datetime": { "type": "string" },
+        "question_ids": { "type": "array", "items": { "type": "string" } },
         "is_active": { "type": "boolean" },
         "created_at": { "type": "string" }
       },
@@ -127,6 +157,125 @@
         "updated_at": { "type": "string" }
       },
       "required": ["key", "value"]
+    },
+    "QuestionFolder": {
+      "title": "QuestionFolder",
+      "type": "object",
+      "description": "Category and sub-exam folder organizing PYQ and uploaded question files",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "slug": { "type": "string" },
+        "parent_id": { "type": "string" },
+        "folder_type": { "type": "string" },
+        "description": { "type": "string" },
+        "color": { "type": "string" },
+        "sort_order": { "type": "number" },
+        "default_duration": { "type": "number" },
+        "default_pos_marks": { "type": "number" },
+        "default_neg_marks": { "type": "number" },
+        "default_total_q": { "type": "number" },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" }
+      },
+      "required": ["id", "name"]
+    },
+    "QuestionFile": {
+      "title": "QuestionFile",
+      "type": "object",
+      "description": "Named question file / PYQ paper inside a folder with year, date, shift and student visibility toggle",
+      "properties": {
+        "id": { "type": "string" },
+        "folder_id": { "type": "string" },
+        "name": { "type": "string" },
+        "original_filename": { "type": "string" },
+        "source_type": { "type": "string" },
+        "exam_name": { "type": "string" },
+        "pyq_year": { "type": "string" },
+        "exam_date": { "type": "string" },
+        "shift": { "type": "string" },
+        "tier": { "type": "string" },
+        "description": { "type": "string" },
+        "is_published_to_students": { "type": "number" },
+        "publish_status": { "type": "string" },
+        "start_datetime": { "type": "string" },
+        "end_datetime": { "type": "string" },
+        "published_exam_id": { "type": "string" },
+        "duration_minutes": { "type": "number" },
+        "positive_marks": { "type": "number" },
+        "negative_marks": { "type": "number" },
+        "total_marks": { "type": "number" },
+        "language_mode": { "type": "string" },
+        "question_count": { "type": "number" },
+        "question_ids": { "type": "array", "items": { "type": "string" } },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" }
+      },
+      "required": ["id", "folder_id", "name", "is_published_to_students"]
+    },
+    "ExamPattern": {
+      "title": "ExamPattern",
+      "type": "object",
+      "description": "Independent competitive exam pattern configuration (SSC, Railway, Banking, UPSC, BPSC, etc.)",
+      "properties": {
+        "id": { "type": "string" },
+        "code": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "default_duration_minutes": { "type": "number" },
+        "default_positive_marks": { "type": "number" },
+        "default_negative_marks": { "type": "number" },
+        "total_questions_default": { "type": "number" },
+        "language_support": { "type": "string" },
+        "sections_json": { "type": "string" },
+        "is_active": { "type": "number" },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" }
+      },
+      "required": ["id", "code", "name", "category"]
+    },
+    "PyqDocument": {
+      "title": "PyqDocument",
+      "type": "object",
+      "description": "Metadata registry for original PYQ PDFs permanently archived in Google Drive (Pariksha CBT Source PDFs)",
+      "properties": {
+        "id": { "type": "string" },
+        "exam_pattern_id": { "type": "string" },
+        "exam_name": { "type": "string" },
+        "exam_year": { "type": "string" },
+        "shift": { "type": "string" },
+        "original_filename": { "type": "string" },
+        "file_sha256": { "type": "string" },
+        "file_size_bytes": { "type": "number" },
+        "drive_folder_name": { "type": "string" },
+        "drive_file_id": { "type": "string" },
+        "drive_web_view_link": { "type": "string" },
+        "language_detected": { "type": "string" },
+        "pdf_type": { "type": "string" },
+        "page_count": { "type": "number" },
+        "ingestion_status": { "type": "string" },
+        "question_folder_id": { "type": "string" },
+        "uploaded_by": { "type": "string" },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" }
+      },
+      "required": ["id", "exam_name", "original_filename", "file_sha256", "drive_file_id", "drive_web_view_link"]
+    },
+    "ApprovedAdmin": {
+      "title": "ApprovedAdmin",
+      "type": "object",
+      "description": "Explicitly approved secondary administrator email allowed to access the Admin Panel",
+      "properties": {
+        "id": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "notes": { "type": "string" },
+        "is_active": { "type": "number" },
+        "added_by": { "type": "string" },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" }
+      },
+      "required": ["id", "email", "is_active"]
     }
   },
   "firestore": {
@@ -161,6 +310,26 @@
     "/settings/{settingId}": {
       "schema": "Setting",
       "description": "Non-secret portal settings"
+    },
+    "/question_folders/{folderId}": {
+      "schema": "QuestionFolder",
+      "description": "Category folders for organizing uploaded question sets and PYQs"
+    },
+    "/question_files/{fileId}": {
+      "schema": "QuestionFile",
+      "description": "Uploaded question files and PYQ papers inside folders"
+    },
+    "/exam_patterns/{patternId}": {
+      "schema": "ExamPattern",
+      "description": "Competitive exam pattern registry"
+    },
+    "/pyq_documents/{documentId}": {
+      "schema": "PyqDocument",
+      "description": "Archived source PYQ PDF Google Drive metadata references (no binaries)"
+    },
+    "/approved_admins/{adminEmailId}": {
+      "schema": "ApprovedAdmin",
+      "description": "Approved admin emails registry (admin-only read/write)"
     }
   }
 }

@@ -231,18 +231,18 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-5 overflow-y-auto">
-      <div className="bg-white rounded-2xl sm:rounded-3xl max-w-4xl w-full my-auto overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[92vh]">
+      <div className="bg-white rounded-2xl sm:rounded-3xl max-w-4xl w-full my-auto overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[92dvh] pb-safe">
         <div className="bg-gradient-to-r from-blue-700 via-blue-800 to-indigo-900 text-white px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center space-x-3">
-            <div className="w-10 h-10 rounded-2xl bg-white/15 flex items-center justify-center text-white backdrop-blur-xs border border-white/20">
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-white/15 flex items-center justify-center text-white backdrop-blur-xs border border-white/20 shrink-0">
               <Users className="w-5 h-5 text-white" />
             </div>
-            <div>
-              <h2 className="text-base sm:text-lg font-black tracking-tight">
-                Bulk Student Import &amp; Instant Admit Card Generator
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-lg font-black tracking-tight leading-snug">
+                Bulk Student Import &amp; Admit Cards
               </h2>
-              <p className="text-[11px] text-blue-200">
-                Bulk upload student data via Excel/CSV, generate admit cards, and prepare for QR gate verification.
+              <p className="text-[11px] text-blue-200 truncate">
+                Upload Excel/CSV data and generate QR admit cards.
               </p>
             </div>
           </div>
@@ -250,7 +250,8 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-2 text-white/70 hover:text-white hover:bg-white/10 rounded-xl transition cursor-pointer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-white/75 hover:text-white hover:bg-white/10 rounded-xl transition cursor-pointer shrink-0"
+            aria-label="Close bulk import modal"
           >
             <X className="w-5 h-5" />
           </button>
@@ -271,7 +272,7 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
               <select
                 value={selectedExamId}
                 onChange={(e) => setSelectedExamId(e.target.value)}
-                className="w-full px-3 py-2 bg-white border border-blue-300 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-blue-500 shadow-2xs text-xs"
+                className="w-full min-h-[44px] px-3 py-2 bg-white border border-blue-300 rounded-xl font-bold text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-blue-500 shadow-2xs text-sm sm:text-xs"
               >
                 <option value="">-- No Exam (Save as Students only) --</option>
                 {exams.map((ex) => (
@@ -283,47 +284,47 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 sm:gap-3 border-b border-slate-200 pb-3">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
                 onClick={() => setMode('excel')}
-                className={`px-3.5 py-1.5 rounded-xl font-bold text-xs transition flex items-center space-x-1.5 cursor-pointer ${
+                className={`min-h-[44px] px-3.5 py-2 rounded-xl font-bold text-xs transition flex items-center justify-center space-x-1.5 cursor-pointer ${
                   mode === 'excel'
                     ? 'bg-blue-600 text-white shadow-xs'
                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                 }`}
               >
-                <FileSpreadsheet className="w-4 h-4" />
-                <span>Upload Excel / CSV File</span>
+                <FileSpreadsheet className="w-4 h-4 shrink-0" />
+                <span>Excel / CSV</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setMode('paste')}
-                className={`px-3.5 py-1.5 rounded-xl font-bold text-xs transition flex items-center space-x-1.5 cursor-pointer ${
+                className={`min-h-[44px] px-3.5 py-2 rounded-xl font-bold text-xs transition flex items-center justify-center space-x-1.5 cursor-pointer ${
                   mode === 'paste'
                     ? 'bg-blue-600 text-white shadow-xs'
                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                 }`}
               >
-                <Clipboard className="w-4 h-4" />
-                <span>Copy &amp; Paste Text</span>
+                <Clipboard className="w-4 h-4 shrink-0" />
+                <span>Copy &amp; Paste</span>
               </button>
             </div>
 
             <button
               type="button"
               onClick={handleDownloadSample}
-              className="px-3.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-xl text-xs font-bold transition flex items-center space-x-1.5 cursor-pointer"
+              className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-xl text-xs font-bold transition flex items-center justify-center space-x-1.5 cursor-pointer"
             >
-              <Download className="w-3.5 h-3.5" />
+              <Download className="w-3.5 h-3.5 shrink-0" />
               <span>Download Sample Excel Template</span>
             </button>
           </div>
 
           {mode === 'excel' && (
-            <div className="border-2 border-dashed border-slate-300 hover:border-blue-500 rounded-2xl p-6 text-center bg-slate-50/50 transition">
+            <div className="border-2 border-dashed border-slate-300 hover:border-blue-500 rounded-2xl p-5 sm:p-6 text-center bg-slate-50/50 transition">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -342,9 +343,9 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer"
+                  className="min-h-[44px] px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer"
                 >
-                  Browse Computer Files
+                  Browse Files
                 </button>
               </div>
             </div>
@@ -360,13 +361,13 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
                 onChange={(e) => setPasteData(e.target.value)}
                 rows={5}
                 placeholder={`Candidate Name, Roll Number, Email, Mobile, Father Name\nAman Kumar, BDC-1001, aman@gmail.com, 9876543210, Shri Rajesh Kumar\nPriya Kumari, BDC-1002, priya@gmail.com, 9876543211, Shri Manoj Sharma`}
-                className="w-full p-3 font-mono text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-hidden bg-slate-50"
+                className="w-full p-3 font-mono text-sm sm:text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-hidden bg-slate-50"
               />
               <button
                 type="button"
                 onClick={handleParsePaste}
                 disabled={!pasteData.trim()}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition disabled:opacity-50 cursor-pointer"
+                className="min-h-[44px] w-full sm:w-auto px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition disabled:opacity-50 cursor-pointer"
               >
                 Parse &amp; Preview Rows
               </button>
@@ -398,7 +399,28 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
                 </button>
               </div>
 
-              <div className="border border-slate-200 rounded-xl max-h-56 overflow-auto">
+              {/* Mobile Preview Cards */}
+              <div className="md:hidden border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-60 overflow-y-auto bg-white">
+                {parsedRows.slice(0, 50).map((row, idx) => (
+                  <div key={idx} className="p-3 space-y-1 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900 truncate">
+                        <span className="text-slate-400 font-mono mr-1.5">#{idx + 1}</span>
+                        {row.name}
+                      </span>
+                      <span className="font-mono text-[11px] font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded shrink-0">
+                        {row.roll_number || 'Auto Roll'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-600 truncate">
+                      {row.email || 'Auto email'} {row.mobile ? `• ${row.mobile}` : ''}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop Preview Table */}
+              <div className="hidden md:block border border-slate-200 rounded-xl max-h-56 overflow-auto">
                 <table className="w-full min-w-[540px] text-left text-xs">
                   <thead className="bg-slate-100 text-slate-700 font-bold sticky top-0 text-[11px] uppercase">
                     <tr>
@@ -434,7 +456,7 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
                   type="button"
                   onClick={handleImportSubmit}
                   disabled={loading}
-                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-md transition flex items-center space-x-2 cursor-pointer disabled:opacity-50"
+                  className="w-full sm:w-auto min-h-[44px] px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-md transition flex items-center justify-center space-x-2 cursor-pointer disabled:opacity-50"
                 >
                   <Check className="w-4 h-4" />
                   <span>{loading ? 'Importing...' : `Confirm & Import ${parsedRows.length} Students Now`}</span>
@@ -478,7 +500,34 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
                   </span>
                 </div>
 
-                <div className="max-h-60 overflow-auto">
+                {/* Mobile Imported Student Cards */}
+                <div className="md:hidden divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                  {(importResults.imported_students || []).map((st: any, idx: number) => (
+                    <div key={idx} className="p-3 space-y-2 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 truncate">{st.name}</div>
+                          <div className="text-[11px] text-slate-500 truncate">{st.email}</div>
+                          {st.mobile && <div className="text-[11px] font-mono text-slate-400">{st.mobile}</div>}
+                        </div>
+                        <span className="font-mono font-bold text-[11px] text-blue-800 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 shrink-0">
+                          {st.roll_number}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handlePreviewCandidateAdmitCard(st)}
+                        className="w-full min-h-[42px] px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition flex items-center justify-center space-x-1.5 cursor-pointer shadow-2xs"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>View / Print Admit Card</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Desktop Imported Students Table */}
+                <div className="hidden md:block max-h-60 overflow-auto">
                   <table className="w-full min-w-[580px] text-left text-xs">
                     <thead className="bg-slate-50 text-slate-600 font-bold text-[11px] border-b border-slate-200 uppercase">
                       <tr>
@@ -531,7 +580,7 @@ export const BulkStudentUploadModal: React.FC<BulkStudentUploadModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-xl transition cursor-pointer"
+            className="min-h-[44px] px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-xl transition cursor-pointer"
           >
             Close
           </button>

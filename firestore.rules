@@ -27,7 +27,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerifiedEmail() && (
-        request.auth.token.email in ['srkmalhotra92@gmail.com', 'rudrarock38@gmail.com'] ||
+        request.auth.token.email in ['rudrarock38@gmail.com', 'rudrap851@gmail.com'] ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
       );
@@ -65,6 +65,93 @@ service cloud.firestore {
         && data.status in ['in_progress', 'completed', 'submitted', 'terminated'];
     }
 
+    function isValidFolderDoc(data, folderId) {
+      return data.keys().hasAll(['id', 'name'])
+        && data.keys().hasOnly([
+          'id', 'name', 'slug', 'parent_id', 'folder_type', 'description',
+          'color', 'sort_order', 'default_duration', 'default_pos_marks',
+          'default_neg_marks', 'default_total_q', 'created_at', 'updated_at'
+        ])
+        && data.id == folderId
+        && isNonEmptyString(data.name, 120)
+        && (!('parent_id' in data) || data.parent_id == null || isValidId(data.parent_id))
+        && (!('folder_type' in data) || data.folder_type in ['category', 'exam']);
+    }
+
+    function isValidFileDoc(data, fileId) {
+      return data.keys().hasAll(['id', 'folder_id', 'name', 'is_published_to_students'])
+        && data.keys().hasOnly([
+          'id', 'folder_id', 'name', 'original_filename', 'source_type', 'exam_name',
+          'pyq_year', 'exam_date', 'shift', 'tier', 'description',
+          'is_published_to_students', 'publish_status', 'start_datetime', 'end_datetime',
+          'published_exam_id', 'duration_minutes', 'positive_marks', 'negative_marks',
+          'total_marks', 'language_mode', 'question_count', 'question_ids',
+          'created_at', 'updated_at'
+        ])
+        && data.id == fileId
+        && isValidId(data.folder_id)
+        && isNonEmptyString(data.name, 200)
+        && (!('exam_date' in data) || data.exam_date == null || (data.exam_date is string && data.exam_date.size() <= 40))
+        && (!('tier' in data) || data.tier == null || (data.tier is string && data.tier.size() <= 60))
+        && (!('publish_status' in data) || data.publish_status in ['draft', 'scheduled', 'live'])
+        && (!('start_datetime' in data) || data.start_datetime == null || (data.start_datetime is string && data.start_datetime.size() <= 64))
+        && (!('end_datetime' in data) || data.end_datetime == null || (data.end_datetime is string && data.end_datetime.size() <= 64))
+        && (!('total_marks' in data) || data.total_marks == null || data.total_marks is number)
+        && (!('question_ids' in data) || (data.question_ids is list && data.question_ids.size() <= 1000))
+        && (data.is_published_to_students is bool || data.is_published_to_students in [0, 1]);
+    }
+
+    function isValidOptionalExternalUrl(data, fieldName) {
+      return !(fieldName in data)
+        || data[fieldName] == null
+        || (data[fieldName] is string
+            && data[fieldName].size() <= 2048
+            && !data[fieldName].matches('^data:.*'));
+    }
+
+    function isValidExamPatternDoc(data, patternId) {
+      return data.keys().hasAll(['id', 'code', 'name', 'category'])
+        && data.keys().hasOnly([
+          'id', 'code', 'name', 'category', 'default_duration_minutes',
+          'default_positive_marks', 'default_negative_marks', 'total_questions_default',
+          'language_support', 'sections_json', 'is_active', 'created_at', 'updated_at'
+        ])
+        && data.id == patternId
+        && isNonEmptyString(data.code, 48)
+        && isNonEmptyString(data.name, 140)
+        && isNonEmptyString(data.category, 80);
+    }
+
+    function isValidPyqDocumentDoc(data, docId) {
+      return data.keys().hasAll(['id', 'exam_name', 'original_filename', 'file_sha256', 'drive_file_id', 'drive_web_view_link'])
+        && data.keys().hasOnly([
+          'id', 'exam_pattern_id', 'exam_name', 'exam_year', 'shift',
+          'original_filename', 'file_sha256', 'file_size_bytes',
+          'drive_folder_name', 'drive_file_id', 'drive_web_view_link',
+          'language_detected', 'pdf_type', 'page_count', 'ingestion_status',
+          'question_folder_id', 'uploaded_by', 'notes', 'created_at', 'updated_at'
+        ])
+        && data.id == docId
+        && isNonEmptyString(data.exam_name, 160)
+        && isNonEmptyString(data.original_filename, 260)
+        && isNonEmptyString(data.file_sha256, 64)
+        && isNonEmptyString(data.drive_file_id, 220)
+        && isNonEmptyString(data.drive_web_view_link, 2048)
+        && data.drive_web_view_link.matches('^https?://.*');
+    }
+
+    function isValidApprovedAdminDoc(data, docId) {
+      return data.keys().hasAll(['id', 'email', 'is_active'])
+        && data.keys().hasOnly([
+          'id', 'email', 'name', 'notes', 'is_active', 'added_by', 'created_at', 'updated_at'
+        ])
+        && data.id == docId
+        && isNonEmptyString(data.email, 200)
+        && (!('name' in data) || data.name == null || (data.name is string && data.name.size() <= 160))
+        && (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500))
+        && (data.is_active is bool || data.is_active in [0, 1]);
+    }
+
     // ===============================================================
     // Global Default-Deny Catch-All
     // ===============================================================
@@ -94,7 +181,8 @@ service cloud.firestore {
           && isValidUserDoc(request.resource.data, userId)
           && request.resource.data.role == resource.data.role
           && request.resource.data.id == resource.data.id
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'mobile', 'updated_at'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'mobile', 'updated_at', 'emailVerified'])
+          && (!('emailVerified' in request.resource.data) || request.resource.data.emailVerified == request.auth.token.email_verified)
         )
         || (isAdmin() && isValidUserDoc(request.resource.data, userId))
       );
@@ -115,19 +203,45 @@ service cloud.firestore {
     }
 
     // Question bank contains answer keys & solutions: Admin read/write only
+    // Reject any embedded data: URI binaries (all images/PDFs belong on Google Drive)
     match /questions/{questionId} {
       allow read: if isAdmin();
       allow create, update: if isAdmin()
         && isValidId(questionId)
         && request.resource.data.keys().hasAll(['id', 'question_en', 'correct_answer'])
         && request.resource.data.id == questionId
-        && request.resource.data.correct_answer in ['A', 'B', 'C', 'D'];
+        && request.resource.data.correct_answer in ['A', 'B', 'C', 'D']
+        && isValidOptionalExternalUrl(request.resource.data, 'image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'option_a_image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'option_b_image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'option_c_image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'option_d_image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'solution_image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'source_document_url');
+      allow delete: if isAdmin();
+    }
+
+    // Sanitized public copy of exam questions for Student Auto-Restore (NO correct_answer or explanations)
+    match /public_exam_questions/{questionId} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && isValidId(questionId)
+        && request.resource.data.keys().hasAll(['id', 'question_en'])
+        && request.resource.data.id == questionId
+        && !('correct_answer' in request.resource.data)
+        && !('explanation_en' in request.resource.data)
+        && !('explanation_hi' in request.resource.data)
+        && isValidOptionalExternalUrl(request.resource.data, 'image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'option_a_image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'option_b_image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'option_c_image_url')
+        && isValidOptionalExternalUrl(request.resource.data, 'option_d_image_url');
       allow delete: if isAdmin();
     }
 
     // Published CBT exams
     match /exams/{examId} {
-      allow read: if isAuthenticated();
+      allow read: if true;
       allow create, update: if isAdmin()
         && isValidId(examId)
         && request.resource.data.keys().hasAll(['id', 'name', 'duration_minutes', 'total_questions'])
@@ -167,10 +281,44 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // Portal settings (authenticated read, admin write)
+    // Portal settings (public flags readable for Student Auto-Restore; writes admin-only)
     match /settings/{settingId} {
-      allow read: if isAuthenticated();
+      allow read: if settingId == 'public' || isAuthenticated();
       allow create, update: if isAdmin() && isValidId(settingId);
+      allow delete: if isAdmin();
+    }
+
+    // Question Vault Folders & Files
+    match /question_folders/{folderId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidId(folderId) && isValidFolderDoc(request.resource.data, folderId);
+      allow delete: if isAdmin();
+    }
+
+    match /question_files/{fileId} {
+      allow read: if isAuthenticated() && (resource.data.is_published_to_students == true || resource.data.is_published_to_students == 1 || isAdmin());
+      allow create, update: if isAdmin() && isValidId(fileId) && isValidFileDoc(request.resource.data, fileId);
+      allow delete: if isAdmin();
+    }
+
+    // Competitive Exam Pattern Registry (authenticated read, admin write)
+    match /exam_patterns/{patternId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidId(patternId) && isValidExamPatternDoc(request.resource.data, patternId);
+      allow delete: if isAdmin();
+    }
+
+    // Archived Source PYQ PDFs (metadata & Google Drive URLs only — Admin only)
+    match /pyq_documents/{documentId} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(documentId) && isValidPyqDocumentDoc(request.resource.data, documentId);
+      allow delete: if isAdmin();
+    }
+
+    // Approved Secondary Admin Emails Registry (strictly Admin-only read/write, PII isolated)
+    match /approved_admins/{adminEmailId} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(adminEmailId) && isValidApprovedAdminDoc(request.resource.data, adminEmailId);
       allow delete: if isAdmin();
     }
   }

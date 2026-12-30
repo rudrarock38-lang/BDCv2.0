@@ -14,32 +14,53 @@ import {
   FileQuestion,
   Calendar,
   Award,
-  HardDrive
+  HardDrive,
+  Download
 } from 'lucide-react';
-import { writeBatch, doc } from 'firebase/firestore';
-import { firebaseConfig, firestoreDb, firebaseAuth, handleFirestoreError, OperationType } from '../../lib/firebase';
-
-const VALID_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
-
-function stripUndefined<T extends Record<string, any>>(obj: T): Record<string, any> {
-  const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined && v !== null) {
-      out[k] = v;
-    }
-  }
-  return out;
-}
+import {
+  firebaseConfig,
+  firebaseAuth,
+  formatFirebaseError,
+} from '../../lib/firebase';
+import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
+import {
+  getDataStorageMode,
+  hydrateLocalDbFromFirestore,
+  setDataStorageMode,
+  STORAGE_MODE_EVENT,
+  type DataStorageMode,
+} from '../../lib/firestoreSync';
+import { runFullVerifiedHybridSync } from '../../lib/hybridCloudSync';
+import { useAuth } from '../../context/AuthContext';
+import { LocalBackupCard } from './LocalBackupCard';
 
 export const FirebaseManager: React.FC = () => {
+  const { loginWithGoogle } = useAuth();
   const [statusData, setStatusData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
+  const [signingInGoogle, setSigningInGoogle] = useState(false);
+  const [fbUser, setFbUser] = useState<FirebaseUser | null>(firebaseAuth.currentUser);
+  const [storageMode, setStorageMode] = useState<DataStorageMode>(() => getDataStorageMode());
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   useEffect(() => {
     fetchStatus();
+    const unsub = onAuthStateChanged(firebaseAuth, (u) => {
+      setFbUser(u);
+    });
+    const onMode = (e: Event) => {
+      const next = (e as CustomEvent<{ mode?: DataStorageMode }>).detail?.mode;
+      const resolved = next === 'local' ? 'local' : next === 'permanent' ? 'permanent' : getDataStorageMode();
+      setStorageMode((prev) => (prev === resolved ? prev : resolved));
+    };
+    window.addEventListener(STORAGE_MODE_EVENT, onMode);
+    return () => {
+      unsub();
+      window.removeEventListener(STORAGE_MODE_EVENT, onMode);
+    };
   }, []);
 
   const fetchStatus = async () => {
@@ -51,6 +72,35 @@ export const FirebaseManager: React.FC = () => {
       setFeedback({ type: 'error', message: err.message || 'Failed to fetch Firebase status' });
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleGoogleAdminAuth = async () => {
+    setSigningInGoogle(true);
+    setFeedback(null);
+    try {
+      const authed = await loginWithGoogle('admin');
+      setFbUser(firebaseAuth.currentUser);
+      await hydrateLocalDbFromFirestore({ force: true }).catch(() => null);
+      const syncRes = await runFullVerifiedHybridSync({ force: true }).catch(() => null);
+      setFeedback({
+        type: 'success',
+        message: syncRes?.synced
+          ? `Connected Firebase Admin as ${authed.email}. Synced ${syncRes.firestoreDocs} text docs to Firestore${
+              syncRes.imagesUploadedToDrive > 0
+                ? ` and ${syncRes.imagesUploadedToDrive} image(s) to Google Drive.`
+                : '.'
+            }`
+          : `Connected Firebase Admin session as ${authed.email}. Cloud Firestore sync & restore are ready!`,
+      });
+      await fetchStatus();
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        message: formatFirebaseError(err),
+      });
+    } finally {
+      setSigningInGoogle(false);
     }
   };
 
@@ -78,158 +128,75 @@ export const FirebaseManager: React.FC = () => {
     }
   };
 
-  const handleSyncAll = async () => {
-    setSyncing(true);
+  const handleRestoreFromCloud = async () => {
+    setRestoring(true);
     setFeedback(null);
     try {
-      const fbUser = firebaseAuth.currentUser;
-      if (!fbUser || !fbUser.emailVerified) {
+      const res = await hydrateLocalDbFromFirestore({ force: true });
+      if (res.skippedAuth) {
         setFeedback({
           type: 'error',
           message:
-            'Cloud Firestore write requires a verified Google Admin sign-in in Firebase Auth. Please sign in with your verified Google admin account first, then click Sync All Data to Firebase.',
+            'Cloud Firestore read requires a verified Google Admin sign-in in Firebase Auth. Please sign in with your verified Google admin account first.',
         });
-        setSyncing(false);
-        return;
-      }
-
-      const exported = await api.exportFirebaseData();
-      const writes: Array<{ collection: string; id: string; data: Record<string, any> }> = [];
-
-      for (const s of exported.subjects || []) {
-        if (!VALID_DOC_ID_RE.test(String(s.id || '')) || !s.name) continue;
-        writes.push({
-          collection: 'subjects',
-          id: String(s.id),
-          data: stripUndefined({
-            id: String(s.id),
-            name: String(s.name).slice(0, 120),
-            code: s.code ? String(s.code) : undefined,
-            description: s.description ? String(s.description) : undefined,
-            created_at: s.created_at ? String(s.created_at) : undefined,
-          }),
-        });
-      }
-
-      for (const t of exported.topics || []) {
-        if (!VALID_DOC_ID_RE.test(String(t.id || '')) || !VALID_DOC_ID_RE.test(String(t.subject_id || '')) || !t.name) continue;
-        writes.push({
-          collection: 'topics',
-          id: String(t.id),
-          data: stripUndefined({
-            id: String(t.id),
-            subject_id: String(t.subject_id),
-            name: String(t.name).slice(0, 150),
-            description: t.description ? String(t.description) : undefined,
-            created_at: t.created_at ? String(t.created_at) : undefined,
-          }),
-        });
-      }
-
-      for (const q of exported.questions || []) {
-        const ans = String(q.correct_answer || '').toUpperCase();
-        if (!VALID_DOC_ID_RE.test(String(q.id || '')) || !q.question_en || !['A', 'B', 'C', 'D'].includes(ans)) continue;
-        writes.push({
-          collection: 'questions',
-          id: String(q.id),
-          data: stripUndefined({
-            ...q,
-            id: String(q.id),
-            question_en: String(q.question_en),
-            correct_answer: ans,
-          }),
-        });
-      }
-
-      for (const e of exported.exams || []) {
-        if (!VALID_DOC_ID_RE.test(String(e.id || '')) || !e.name) continue;
-        writes.push({
-          collection: 'exams',
-          id: String(e.id),
-          data: stripUndefined({
-            ...e,
-            id: String(e.id),
-            name: String(e.name).slice(0, 200),
-            duration_minutes: Number(e.duration_minutes || 60),
-            total_questions: Number(e.total_questions || 0),
-          }),
-        });
-      }
-
-      for (const r of exported.results || []) {
-        if (!VALID_DOC_ID_RE.test(String(r.id || '')) || !r.attempt_id || !r.exam_id || !r.student_id) continue;
-        writes.push({
-          collection: 'results',
-          id: String(r.id),
-          data: stripUndefined({
-            ...r,
-            id: String(r.id),
-            attempt_id: String(r.attempt_id),
-            exam_id: String(r.exam_id),
-            student_id: String(r.student_id),
-            final_score: Number(r.final_score ?? 0),
-          }),
-        });
-      }
-
-      const publicSettings: Record<string, string> = {};
-      for (const [key, val] of Object.entries(exported.settings || {})) {
-        if (!key.startsWith('smtp_') && !key.startsWith('firebase_')) {
-          publicSettings[key] = String(val);
-        }
-      }
-      writes.push({
-        collection: 'settings',
-        id: 'public',
-        data: {
-          ...publicSettings,
-          synced_at: new Date().toISOString(),
-        },
-      });
-
-      const CHUNK_SIZE = 400;
-      for (let i = 0; i < writes.length; i += CHUNK_SIZE) {
-        const chunk = writes.slice(i, i + CHUNK_SIZE);
-        const batch = writeBatch(firestoreDb);
-        for (const item of chunk) {
-          batch.set(doc(firestoreDb, item.collection, item.id), item.data, { merge: true });
-        }
-        try {
-          await batch.commit();
-        } catch (fsErr) {
-          handleFirestoreError(fsErr, OperationType.WRITE, chunk[0]?.collection || 'batch_sync');
-        }
-      }
-
-      const breakdown = {
-        subjects: (exported.subjects || []).length,
-        topics: (exported.topics || []).length,
-        questions: (exported.questions || []).length,
-        exams: (exported.exams || []).length,
-        results: (exported.results || []).length,
-        settings: Object.keys(publicSettings).length,
-      };
-
-      const res = await api.syncAllToFirebase({
-        cloudSynced: true,
-        totalSynced: writes.length,
-        breakdown,
-      });
-
-      if (res.success) {
+      } else if (res.hydrated && res.restoredCounts) {
         setFeedback({
           type: 'success',
-          message: `Synced ${writes.length} live documents directly to Cloud Firestore (${currentProjectId}).`
+          message: `Restored ${res.restoredCounts.exams || 0} exam(s), ${res.restoredCounts.questions || 0} question(s), and ${res.restoredCounts.question_files || 0} vault paper(s) from Cloud Firestore.`,
+        });
+      } else if (res.reason === 'cloud_empty') {
+        setFeedback({
+          type: 'error',
+          message: 'Cloud Firestore has no backed-up exams or questions yet. Click "Sync All Data to Firebase" first.',
         });
       } else {
         setFeedback({
           type: 'error',
-          message: res.error || 'Failed to record Firebase sync summary.'
+          message: res.error || 'Could not restore data from Cloud Firestore.',
         });
       }
       await fetchStatus();
     } catch (err: any) {
-      setFeedback({ type: 'error', message: err.message || 'Cloud Firestore sync error' });
+      setFeedback({ type: 'error', message: formatFirebaseError(err) });
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const handleSyncAll = async () => {
+    setSyncing(true);
+    setFeedback(null);
+    try {
+      const result = await runFullVerifiedHybridSync({ force: true });
+      if (!result.firestoreReady) {
+        setFeedback({
+          type: 'error',
+          message:
+            'Cloud Firestore write requires a verified Google Admin sign-in in Firebase Auth. Click "Sign In with Google Admin" below first, then sync.',
+        });
+        return;
+      }
+
+      if (result.synced) {
+        const imgNote =
+          result.imagesUploadedToDrive > 0
+            ? ` Uploaded ${result.imagesUploadedToDrive} image(s) to Google Drive.`
+            : result.imagesPendingDrive > 0 && !result.driveConnected
+            ? ` (${result.imagesPendingDrive} local image(s) waiting — connect Google Drive to move them permanently.)`
+            : '';
+        setFeedback({
+          type: 'success',
+          message: `Synced ${result.firestoreDocs} text/exam documents to Cloud Firestore (${currentProjectId}).${imgNote}`,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: result.error || 'Failed to sync local data to Cloud Firestore.',
+        });
+      }
+      await fetchStatus();
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: formatFirebaseError(err) });
     } finally {
       setSyncing(false);
     }
@@ -244,42 +211,121 @@ export const FirebaseManager: React.FC = () => {
   return (
     <div className="p-3.5 sm:p-6 lg:p-8 space-y-6 sm:space-y-8 max-w-7xl mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-5">
-        <div>
-          <div className="flex items-center space-x-2">
-            <div className="p-2 bg-amber-500/10 text-amber-600 rounded-lg shrink-0">
-              <Database className="w-6 h-6" />
-            </div>
-            <h1 className="text-xl sm:text-3xl font-black text-slate-900 tracking-tight">
+        <div className="flex items-start space-x-3">
+          <div className="p-2.5 bg-amber-500/10 text-amber-600 rounded-xl border border-amber-200/80 shrink-0">
+            <Database className="w-5 h-5" />
+          </div>
+          <div>
+            <h1 className="text-xl sm:text-2xl font-display font-extrabold text-slate-900 tracking-tight">
               Firebase Cloud Database & Sync
             </h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Real-time synchronization engine between local CBT data and Google Firebase Firestore cloud.
+            </p>
+            <div className="mt-2 inline-flex items-center gap-2 text-xs font-semibold text-slate-700">
+              <span>Central Data Mode:</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={storageMode === 'permanent'}
+                onClick={async () => {
+                  const nextMode: DataStorageMode = storageMode === 'permanent' ? 'local' : 'permanent';
+                  setDataStorageMode(nextMode);
+                  setStorageMode(nextMode);
+                  try {
+                    await api.updateSettings({ storage_mode: nextMode });
+                    if (nextMode === 'permanent') {
+                      const res = await runFullVerifiedHybridSync({ force: true });
+                      if (res.synced) {
+                        const imgMsg =
+                          res.imagesUploadedToDrive > 0
+                            ? ` + ${res.imagesUploadedToDrive} image(s) to Google Drive`
+                            : res.imagesPendingDrive > 0 && !res.driveConnected
+                            ? ` (${res.imagesPendingDrive} image(s) waiting for Google Drive)`
+                            : '';
+                        setFeedback({ type: 'success', message: `Permanent Cloud ON — synced ${res.firestoreDocs} text docs to Firestore${imgMsg}.` });
+                      }
+                    } else {
+                      setFeedback({ type: 'success', message: 'Local Only mode ON — automatic Drive & Firestore sync paused.' });
+                    }
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  storageMode === 'permanent' ? 'bg-emerald-500' : 'bg-slate-400'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                    storageMode === 'permanent' ? 'translate-x-4.5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+              <span className={storageMode === 'permanent' ? 'text-emerald-700' : 'text-amber-700'}>
+                {storageMode === 'permanent' ? 'Permanent Cloud (ON)' : 'Local Only (OFF)'}
+              </span>
+            </div>
           </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Real-time synchronization engine between local CBT data and Google Firebase Firestore cloud.
-          </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-1 xs:grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
           <button
             type="button"
             onClick={handleTestConnection}
-            disabled={testingConn || syncing}
-            className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-xl shadow-2xs flex items-center space-x-2 transition cursor-pointer disabled:opacity-50"
+            disabled={testingConn || syncing || restoring}
+            className="min-h-[44px] px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-xl shadow-2xs flex items-center justify-center space-x-2 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
-            <Zap className={`w-4 h-4 text-amber-500 ${testingConn ? 'animate-bounce' : ''}`} />
+            <Zap className="w-4 h-4 text-amber-500 shrink-0" />
             <span>{testingConn ? 'Pinging Cloud...' : 'Test Connection'}</span>
           </button>
 
           <button
             type="button"
-            onClick={handleSyncAll}
-            disabled={syncing || testingConn}
-            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer disabled:opacity-50"
+            onClick={handleRestoreFromCloud}
+            disabled={restoring || syncing || testingConn}
+            className="min-h-[44px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-2 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
-            <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
+            <Download className={`w-4 h-4 shrink-0 ${restoring ? 'animate-bounce' : ''}`} />
+            <span>{restoring ? 'Restoring...' : 'Restore from Cloud'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSyncAll}
+            disabled={syncing || testingConn || restoring}
+            className="min-h-[44px] px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-2 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+          >
+            <RefreshCw className={`w-4 h-4 shrink-0 ${syncing ? 'animate-spin' : ''}`} />
             <span>{syncing ? 'Syncing to Cloud...' : 'Sync All Data to Firebase'}</span>
           </button>
         </div>
       </div>
+
+      {(!fbUser || !fbUser.emailVerified) && (
+        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start space-x-3 text-xs text-amber-950">
+            <ShieldCheck className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-amber-950">Firebase Admin Google Session Required for Cloud Sync</p>
+              <p className="text-amber-800 mt-0.5">
+                {fbUser
+                  ? `Signed in as ${fbUser.email || 'user'}, awaiting verified Google Admin authentication.`
+                  : 'You are signed into the local console, but Firebase Cloud Firestore is not authenticated yet.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleGoogleAdminAuth}
+            disabled={signingInGoogle || syncing || restoring}
+            className="min-h-[42px] px-4 py-2 bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-2 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>{signingInGoogle ? 'Signing In...' : 'Sign In with Google Admin'}</span>
+          </button>
+        </div>
+      )}
 
       {feedback && (
         <div
@@ -301,23 +347,23 @@ export const FirebaseManager: React.FC = () => {
         </div>
       )}
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        <div className="p-5 rounded-2xl bg-gradient-to-br from-slate-900 to-indigo-950 text-white shadow-md relative overflow-hidden">
-          <div className="absolute top-0 right-0 p-4 opacity-10">
-            <Database className="w-24 h-24" />
-          </div>
-          <div className="flex items-center space-x-2 text-xs font-bold text-indigo-300 uppercase tracking-wider">
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            <span>Connection Status</span>
-          </div>
-          <div className="mt-3 flex items-center space-x-3">
-            <span className="relative flex h-3.5 w-3.5">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-emerald-500"></span>
-            </span>
-            <span className="text-xl font-black text-white">
-              {loading ? 'Checking Connection...' : statusData?.connected ? 'Connected to Firestore' : 'Disconnected'}
-            </span>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-5 items-stretch tabular-nums">
+        <div className="p-5 rounded-2xl bg-[#0F172A] bg-arch-grid border border-slate-800 text-white shadow-xs relative overflow-hidden flex flex-col justify-between">
+          <div>
+            <div className="flex items-center space-x-2 text-xs font-bold text-blue-300 uppercase tracking-wider">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>Connection Status</span>
+            </div>
+            <div className="mt-3 flex items-center space-x-2.5">
+              {statusData?.connected ? (
+                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+              ) : (
+                <AlertCircle className="w-5 h-5 text-amber-400 shrink-0" />
+              )}
+              <span className="text-lg sm:text-xl font-display font-extrabold text-white">
+                {loading ? 'Checking Connection...' : statusData?.connected ? 'Connected to Firestore' : 'Disconnected'}
+              </span>
+            </div>
           </div>
           <div className="mt-4 pt-3 border-t border-slate-800 text-[11px] text-slate-400 flex flex-wrap items-center justify-between gap-1.5">
             <span>Project ID:</span>
@@ -325,14 +371,16 @@ export const FirebaseManager: React.FC = () => {
           </div>
         </div>
 
-        <div className="p-5 rounded-2xl bg-white border border-slate-200 shadow-2xs">
-          <div className="flex items-center space-x-2 text-xs font-bold text-slate-500 uppercase tracking-wider">
-            <Layers className="w-4 h-4 text-indigo-600" />
-            <span>Total Synced to Cloud</span>
-          </div>
-          <div className="mt-3 text-3xl font-black text-slate-900">
-            {statusData?.lastSyncStats?.totalSynced ?? Object.values(breakdown).reduce((a: number, b: any) => a + Number(b || 0), 0)}
-            <span className="text-xs font-medium text-slate-400 ml-2">documents</span>
+        <div className="p-5 rounded-2xl bg-white border border-slate-200 shadow-2xs flex flex-col justify-between">
+          <div>
+            <div className="flex items-center space-x-2 text-xs font-bold text-slate-500 uppercase tracking-wider">
+              <Layers className="w-4 h-4 text-indigo-600 shrink-0" />
+              <span>Total Synced to Cloud</span>
+            </div>
+            <div className="mt-3 text-3xl font-display font-extrabold text-slate-900">
+              {statusData?.lastSyncStats?.totalSynced ?? Object.values(breakdown).reduce((a: number, b: any) => a + Number(b || 0), 0)}
+              <span className="text-xs font-medium text-slate-400 ml-2">documents</span>
+            </div>
           </div>
           <div className="mt-4 pt-3 border-t border-slate-100 text-[11px] text-slate-500 flex items-center justify-between">
             <span>Status:</span>
@@ -343,16 +391,18 @@ export const FirebaseManager: React.FC = () => {
           </div>
         </div>
 
-        <div className="p-5 rounded-2xl bg-white border border-slate-200 shadow-2xs">
-          <div className="flex items-center space-x-2 text-xs font-bold text-slate-500 uppercase tracking-wider">
-            <Clock className="w-4 h-4 text-amber-500" />
-            <span>Last Sync Time</span>
-          </div>
-          <div className="mt-3 text-base font-bold text-slate-800 truncate">
-            {statusData?.lastSyncStats?.lastSyncTime &&
-            !Number.isNaN(new Date(statusData.lastSyncStats.lastSyncTime).getTime())
-              ? new Date(statusData.lastSyncStats.lastSyncTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-              : 'Auto-sync active'}
+        <div className="p-5 rounded-2xl bg-white border border-slate-200 shadow-2xs flex flex-col justify-between">
+          <div>
+            <div className="flex items-center space-x-2 text-xs font-bold text-slate-500 uppercase tracking-wider">
+              <Clock className="w-4 h-4 text-amber-500 shrink-0" />
+              <span>Last Sync Time</span>
+            </div>
+            <div className="mt-3 text-lg font-display font-bold text-slate-800 truncate">
+              {statusData?.lastSyncStats?.lastSyncTime &&
+              !Number.isNaN(new Date(statusData.lastSyncStats.lastSyncTime).getTime())
+                ? new Date(statusData.lastSyncStats.lastSyncTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                : 'Auto-sync active'}
+            </div>
           </div>
           <div className="mt-4 pt-3 border-t border-slate-100 text-[11px] text-slate-500 flex items-center justify-between">
             <span>Latency:</span>
@@ -373,14 +423,14 @@ export const FirebaseManager: React.FC = () => {
             href={`https://console.firebase.google.com/project/${currentProjectId}/firestore`}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-xs text-indigo-600 hover:text-indigo-800 font-bold flex items-center space-x-1 transition shrink-0"
+            className="min-h-[44px] inline-flex items-center space-x-1 text-xs text-indigo-600 hover:text-indigo-800 font-bold transition shrink-0"
           >
             <span>Open Firebase Console</span>
             <ExternalLink className="w-3.5 h-3.5" />
           </a>
         </div>
 
-        <div className="grid grid-cols-1 xs:grid-cols-2 lg:grid-cols-4 gap-px bg-slate-100 border-b border-slate-100">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-100 border-b border-slate-100 tabular-nums">
           <div className="p-4 sm:p-5 bg-white">
             <div className="flex items-center space-x-2 text-slate-500 text-xs font-semibold">
               <Users className="w-4 h-4 text-blue-500" />
@@ -426,7 +476,7 @@ export const FirebaseManager: React.FC = () => {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 xs:grid-cols-2 lg:grid-cols-4 gap-px bg-slate-100">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-100 tabular-nums">
           <div className="p-4 sm:p-5 bg-white">
             <div className="text-xs font-semibold text-slate-500">Subjects & Topics</div>
             <div className="text-lg font-bold text-slate-800 mt-1">
@@ -460,6 +510,8 @@ export const FirebaseManager: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <LocalBackupCard onRestored={() => void fetchStatus()} />
 
       <div className="p-4 sm:p-5 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
         <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center space-x-2">

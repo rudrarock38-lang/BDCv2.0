@@ -270,43 +270,38 @@ export const CandidateVerification: React.FC = () => {
     <div className="p-3.5 sm:p-6 lg:p-8 space-y-5 sm:space-y-6 max-w-7xl mx-auto">
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-200 pb-5">
         <div>
-          <div className="flex items-start sm:items-center space-x-3">
-            <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-indigo-600 text-white shadow-md flex items-center justify-center font-bold shrink-0">
-              <UserCheck className="w-5 h-5 sm:w-6 sm:h-6" />
-            </div>
-            <div className="min-w-0">
-              <h1 className="text-lg sm:text-2xl font-black text-slate-900 tracking-tight flex flex-wrap items-center gap-2">
-                <span>Gate Entry & Candidate Verification</span>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-800 uppercase tracking-wider">
-                  Live Center Desk
-                </span>
-              </h1>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Verify registered students, allocate exam seats, grant gate admission, and enforce hall security.
-              </p>
-            </div>
-          </div>
+          <p className="text-[11px] font-bold uppercase tracking-widest text-blue-600">
+            Gate Verification Desk
+          </p>
+          <h1 className="font-display text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight mt-0.5 flex items-center gap-2">
+            <UserCheck className="w-6 h-6 text-blue-600 shrink-0" />
+            <span>Gate Entry &amp; Candidate Verification</span>
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+            Verify registered students, allocate exam seats, grant gate admission, and enforce hall security.
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
-          <div className="w-full sm:w-auto flex items-center justify-between sm:justify-start bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-2xs space-x-2.5">
-            <ShieldCheck className={`w-4 h-4 ${requireGateVerification ? 'text-emerald-600' : 'text-slate-400'}`} />
-            <div className="text-left">
+          <div className="w-full sm:w-auto min-h-[44px] flex items-center justify-between sm:justify-start bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-2xs space-x-2.5">
+            <ShieldCheck className={`w-4 h-4 shrink-0 ${requireGateVerification ? 'text-emerald-600' : 'text-slate-400'}`} />
+            <div className="text-left flex-1 sm:flex-initial">
               <div className="text-[11px] font-bold text-slate-800 leading-tight">Strict Gate Check</div>
               <div className="text-[10px] text-slate-500">
-                {requireGateVerification ? 'Enforced (Admin approval required)' : 'Open Entry Mode'}
+                {requireGateVerification ? 'Enforced · Admin approval' : 'Open Entry Mode'}
               </div>
             </div>
             <button
               type="button"
               onClick={handleTogglePolicy}
-              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
+              aria-label="Toggle Strict Gate Check"
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
                 requireGateVerification ? 'bg-emerald-600' : 'bg-slate-300'
               }`}
             >
               <span
-                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
-                  requireGateVerification ? 'translate-x-4' : 'translate-x-0'
+                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
+                  requireGateVerification ? 'translate-x-5' : 'translate-x-0'
                 }`}
               />
             </button>
@@ -317,9 +312,9 @@ export const CandidateVerification: React.FC = () => {
               type="button"
               onClick={handleExportGateSheet}
               disabled={exporting}
-              className="px-3 py-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold rounded-xl shadow-2xs flex items-center space-x-1.5 transition cursor-pointer disabled:opacity-50"
+              className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold rounded-xl shadow-2xs flex items-center justify-center space-x-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
-              <Download className="w-3.5 h-3.5 text-slate-500" />
+              <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               <span>{exporting ? 'Exporting...' : 'Export Gate Sheet'}</span>
             </button>
           )}
@@ -328,9 +323,9 @@ export const CandidateVerification: React.FC = () => {
             type="button"
             onClick={() => selectedExamId && loadCandidates(selectedExamId)}
             disabled={actionLoading}
-            className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold rounded-xl border border-indigo-200 flex items-center space-x-1.5 transition cursor-pointer"
+            className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold rounded-xl border border-blue-200 flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${actionLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${actionLoading ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
           </button>
         </div>
@@ -346,7 +341,7 @@ export const CandidateVerification: React.FC = () => {
               <select
                 value={selectedExamId}
                 onChange={(e) => setSelectedExamId(e.target.value)}
-                className="w-full sm:w-96 min-w-0 max-w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl font-bold text-xs sm:text-sm text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden transition"
+                className="w-full sm:w-96 min-w-0 max-w-full min-h-[44px] px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl font-bold text-sm sm:text-xs text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden transition"
               >
                 {exams.map((ex) => (
                   <option key={ex.id} value={ex.id}>
@@ -371,73 +366,73 @@ export const CandidateVerification: React.FC = () => {
             </div>
           </div>
 
-          <div className="text-xs text-slate-500 md:text-right">
+          <div className="text-xs text-slate-500 md:text-right tabular-nums">
             <div>Center Verification Desk: <strong>Invigilator Gate 1</strong></div>
             <div className="text-[11px] text-slate-400">Total Registered Candidates: <strong>{stats.total}</strong></div>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-3.5 pt-3 border-t border-slate-100">
-          <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-3.5 pt-3 border-t border-slate-100 tabular-nums">
+          <div className="bg-white rounded-xl p-4 border border-slate-200 flex flex-col justify-between">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-500">Total Candidates</span>
-              <User className="w-4 h-4 text-slate-400" />
+              <User className="w-4 h-4 text-slate-400 shrink-0" />
             </div>
-            <div className="text-2xl font-black text-slate-900 mt-1">{stats.total}</div>
-            <span className="text-[10px] text-slate-400">Registered for test</span>
+            <div className="font-display text-2xl font-extrabold text-slate-900 mt-1.5">{stats.total}</div>
+            <span className="text-[11px] text-slate-400 mt-0.5">Registered for test</span>
           </div>
 
-          <div className="bg-emerald-50 rounded-xl p-3.5 border border-emerald-200">
+          <div className="bg-white rounded-xl p-4 border border-slate-200 flex flex-col justify-between">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-emerald-800">Verified & Admitted</span>
-              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              <span className="text-xs font-bold text-slate-500">Verified &amp; Admitted</span>
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             </div>
-            <div className="text-2xl font-black text-emerald-700 mt-1">{stats.verified}</div>
-            <span className="text-[10px] text-emerald-700 font-semibold">
+            <div className="font-display text-2xl font-extrabold text-emerald-600 mt-1.5">{stats.verified}</div>
+            <span className="text-[11px] text-slate-500 font-medium mt-0.5">
               {stats.total > 0 ? `${Math.round((stats.verified / stats.total) * 100)}% entered` : '0% entered'}
             </span>
           </div>
 
-          <div className="bg-amber-50 rounded-xl p-3.5 border border-amber-200">
+          <div className="bg-white rounded-xl p-4 border border-slate-200 flex flex-col justify-between">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-amber-800">Pending at Gate</span>
-              <Clock className="w-4 h-4 text-amber-600" />
+              <span className="text-xs font-bold text-slate-500">Pending at Gate</span>
+              <Clock className="w-4 h-4 text-amber-600 shrink-0" />
             </div>
-            <div className="text-2xl font-black text-amber-700 mt-1">{stats.pending}</div>
-            <span className="text-[10px] text-amber-700 font-semibold">Awaiting Verification</span>
+            <div className="font-display text-2xl font-extrabold text-amber-600 mt-1.5">{stats.pending}</div>
+            <span className="text-[11px] text-slate-500 font-medium mt-0.5">Awaiting verification</span>
           </div>
 
-          <div className="bg-rose-50 rounded-xl p-3.5 border border-rose-200">
+          <div className="bg-white rounded-xl p-4 border border-slate-200 flex flex-col justify-between">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-rose-800">Denied / Flagged</span>
-              <ShieldAlert className="w-4 h-4 text-rose-600" />
+              <span className="text-xs font-bold text-slate-500">Denied / Flagged</span>
+              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
             </div>
-            <div className="text-2xl font-black text-rose-700 mt-1">{stats.rejected}</div>
-            <span className="text-[10px] text-rose-700 font-semibold">Entry Rejected</span>
+            <div className="font-display text-2xl font-extrabold text-rose-600 mt-1.5">{stats.rejected}</div>
+            <span className="text-[11px] text-slate-500 font-medium mt-0.5">Entry rejected</span>
           </div>
         </div>
       </div>
 
-      <div className="bg-gradient-to-r from-indigo-900 via-slate-900 to-slate-950 rounded-2xl sm:rounded-3xl p-4 sm:p-7 text-white shadow-xl space-y-4 sm:space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="bg-[#0F172A] bg-arch-grid border border-slate-800 rounded-2xl p-4 sm:p-6 text-white shadow-lg space-y-4 sm:space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
-            <div className="flex items-center space-x-2 text-indigo-400 text-xs font-bold uppercase tracking-wider">
-              <ScanLine className="w-4 h-4" />
-              <span>Instant Gate Scanner & Roll Number Look-up</span>
+            <div className="flex items-center space-x-2 text-blue-400 text-[11px] font-bold uppercase tracking-widest">
+              <ScanLine className="w-4 h-4 shrink-0" />
+              <span>Instant Gate Scanner &amp; Roll Look-up</span>
             </div>
-            <h2 className="text-lg sm:text-xl font-black tracking-tight text-white mt-1">
-              Verify Candidate at the Examination Hall Gate
+            <h2 className="font-display text-lg sm:text-xl font-extrabold tracking-tight text-white mt-1">
+              Verify Candidate at Examination Hall Gate
             </h2>
           </div>
-          <span className="text-[11px] text-slate-400 bg-white/10 px-3 py-1 rounded-full backdrop-blur-xs self-start sm:self-auto">
-            Barcode Scanner / Keyboard Ready
+          <span className="text-[11px] font-mono text-slate-400 self-start sm:self-auto">
+            Barcode · QR · Keyboard Ready
           </span>
         </div>
 
         <div className="flex flex-col sm:flex-row gap-3">
           <form onSubmit={handleQuickScan} className="flex-1 flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1">
-              <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-indigo-300">
+              <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-blue-300">
                 <Search className="w-5 h-5" />
               </div>
               <input
@@ -445,16 +440,16 @@ export const CandidateVerification: React.FC = () => {
                 type="text"
                 value={quickScanInput}
                 onChange={(e) => setQuickScanInput(e.target.value)}
-                placeholder="Scan Barcode or Type Roll Number / Candidate Email / Mobile..."
-                className="w-full pl-11 pr-4 py-3 bg-white/10 border border-white/20 rounded-2xl text-white placeholder-slate-400 font-mono text-sm sm:text-base focus:bg-white/20 focus:border-indigo-400 focus:outline-hidden transition"
+                placeholder="Scan Barcode or Type Roll Number / Email / Mobile..."
+                className="w-full min-h-[48px] pl-11 pr-4 py-3 bg-white/10 border border-white/20 rounded-xl text-white placeholder-slate-400 font-mono text-sm sm:text-base focus:bg-white/15 focus:border-blue-400 focus:outline-hidden transition"
               />
             </div>
 
             <button
               type="submit"
-              className="px-5 py-3 bg-indigo-500 hover:bg-indigo-600 active:bg-indigo-700 text-white font-bold text-sm rounded-2xl shadow-md transition flex items-center justify-center space-x-2 cursor-pointer shrink-0"
+              className="min-h-[48px] px-5 py-3 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-bold text-xs sm:text-sm rounded-xl shadow-md transition flex items-center justify-center space-x-2 cursor-pointer shrink-0 whitespace-nowrap"
             >
-              <ScanLine className="w-4 h-4" />
+              <ScanLine className="w-4 h-4 shrink-0" />
               <span>Search Candidate</span>
             </button>
           </form>
@@ -462,10 +457,10 @@ export const CandidateVerification: React.FC = () => {
           <button
             type="button"
             onClick={() => setIsCameraScannerOpen(true)}
-            className="px-5 py-3 bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-600 text-slate-950 font-black text-sm rounded-2xl shadow-lg transition flex items-center justify-center space-x-2 cursor-pointer shrink-0"
+            className="min-h-[48px] px-5 py-3 bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-600 text-slate-950 font-black text-xs sm:text-sm rounded-xl shadow-lg transition flex items-center justify-center space-x-2 cursor-pointer shrink-0 whitespace-nowrap"
           >
-            <Camera className="w-5 h-5 stroke-[2.5]" />
-            <span>Scan Admit Card QR (Start Camera)</span>
+            <Camera className="w-5 h-5 stroke-[2.5] shrink-0" />
+            <span>Scan Admit Card QR</span>
           </button>
         </div>
 
@@ -517,37 +512,35 @@ export const CandidateVerification: React.FC = () => {
                     </span>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 mt-1.5 text-xs">
-                    <div className="flex items-center space-x-1.5 bg-blue-500/20 px-2.5 py-0.5 rounded-lg border border-blue-400/30 text-blue-200">
-                      <BookOpen className="w-3.5 h-3.5 text-blue-300" />
-                      <span>Exam: <strong>{scannedCandidate.exam_name || 'General CBT Assessment'}</strong></span>
-                    </div>
-
-                    <div className="flex items-center space-x-1.5 bg-emerald-500/20 px-2 py-0.5 rounded-lg border border-emerald-400/30 text-emerald-300">
-                      <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                      <span>Registration: <strong>{scannedCandidate.registration_status === 'active' ? 'Registered & Active' : 'Registered'}</strong></span>
-                    </div>
-
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 text-xs text-slate-300">
+                    <span>
+                      Exam: <strong className="text-white">{scannedCandidate.exam_name || 'General CBT Assessment'}</strong>
+                    </span>
+                    <span className="text-slate-500">·</span>
+                    <span className="text-emerald-300 font-semibold">
+                      {scannedCandidate.registration_status === 'active' ? 'Registered & Active' : 'Registered'}
+                    </span>
                     {scannedCandidate.category && (
-                      <span className="bg-white/10 px-2 py-0.5 rounded text-[11px] text-slate-300">
-                        Cat: {scannedCandidate.category}
-                      </span>
+                      <>
+                        <span className="text-slate-500">·</span>
+                        <span>Cat: {scannedCandidate.category}</span>
+                      </>
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 mt-1.5 font-mono">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 mt-1 font-mono">
                     <span>Roll: <strong>{scannedCandidate.roll_number}</strong></span>
-                    <span>•</span>
+                    <span className="text-slate-500">·</span>
                     <span className="break-all">{scannedCandidate.email}</span>
                     {scannedCandidate.mobile && (
                       <>
-                        <span>•</span>
+                        <span className="text-slate-500">·</span>
                         <span>Mob: {scannedCandidate.mobile}</span>
                       </>
                     )}
                     {scannedCandidate.guardian_name && (
                       <>
-                        <span>•</span>
+                        <span className="text-slate-500">·</span>
                         <span className="font-sans text-slate-300">Guardian: {scannedCandidate.guardian_name}</span>
                       </>
                     )}
@@ -573,7 +566,7 @@ export const CandidateVerification: React.FC = () => {
                   value={seatNumber}
                   onChange={(e) => setSeatNumber(e.target.value)}
                   placeholder="e.g. Lab 2 / Desk A-14"
-                  className="w-full px-3 py-2 bg-white/10 border border-white/20 rounded-xl text-white placeholder-slate-400 focus:bg-white/20 focus:outline-hidden"
+                  className="w-full min-h-[44px] px-3 py-2 bg-white/10 border border-white/20 rounded-xl text-sm sm:text-xs text-white placeholder-slate-400 focus:bg-white/20 focus:outline-hidden"
                 />
               </div>
 
@@ -586,29 +579,29 @@ export const CandidateVerification: React.FC = () => {
                   value={deskNotes}
                   onChange={(e) => setDeskNotes(e.target.value)}
                   placeholder="e.g. Identity Card & Biometric Matched"
-                  className="w-full px-3 py-2 bg-white/10 border border-white/20 rounded-xl text-white placeholder-slate-400 focus:bg-white/20 focus:outline-hidden"
+                  className="w-full min-h-[44px] px-3 py-2 bg-white/10 border border-white/20 rounded-xl text-sm sm:text-xs text-white placeholder-slate-400 focus:bg-white/20 focus:outline-hidden"
                 />
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-2">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 sm:gap-3 pt-2 w-full sm:w-auto">
               <button
                 type="button"
                 onClick={() => handleVerifyCandidate(scannedCandidate.student_id, 'verified')}
                 disabled={actionLoading}
-                className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl shadow-md transition flex items-center space-x-2 cursor-pointer"
+                className="col-span-2 sm:col-span-1 min-h-[44px] px-5 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs rounded-xl shadow-md transition flex items-center justify-center space-x-2 cursor-pointer whitespace-nowrap"
               >
-                <Check className="w-4 h-4 stroke-[3]" />
-                <span>Approve & Grant Entry</span>
+                <Check className="w-4 h-4 stroke-[3] shrink-0" />
+                <span>Approve &amp; Grant Entry</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setAdmitCardCandidate(scannedCandidate)}
-                className="px-4 py-2.5 bg-white/15 hover:bg-white/25 text-white font-bold text-xs rounded-xl transition flex items-center space-x-2 cursor-pointer"
+                className="min-h-[44px] px-4 py-2.5 bg-white/15 hover:bg-white/25 text-white font-bold text-xs rounded-xl transition flex items-center justify-center space-x-2 cursor-pointer whitespace-nowrap"
               >
-                <Printer className="w-4 h-4" />
-                <span>Print Gate Entry Slip</span>
+                <Printer className="w-4 h-4 shrink-0" />
+                <span>Print Slip</span>
               </button>
 
               {scannedCandidate.verification_status === 'verified' ? (
@@ -616,7 +609,7 @@ export const CandidateVerification: React.FC = () => {
                   type="button"
                   onClick={() => handleVerifyCandidate(scannedCandidate.student_id, 'pending')}
                   disabled={actionLoading}
-                  className="px-3.5 py-2.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 font-bold text-xs rounded-xl border border-amber-400/40 transition cursor-pointer"
+                  className="min-h-[44px] px-3.5 py-2.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 font-bold text-xs rounded-xl border border-amber-400/40 transition flex items-center justify-center cursor-pointer whitespace-nowrap"
                 >
                   Revoke Entry
                 </button>
@@ -625,7 +618,7 @@ export const CandidateVerification: React.FC = () => {
                   type="button"
                   onClick={() => handleVerifyCandidate(scannedCandidate.student_id, 'rejected')}
                   disabled={actionLoading}
-                  className="px-3.5 py-2.5 bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 font-bold text-xs rounded-xl border border-rose-400/40 transition cursor-pointer"
+                  className="min-h-[44px] px-3.5 py-2.5 bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 font-bold text-xs rounded-xl border border-rose-400/40 transition flex items-center justify-center cursor-pointer whitespace-nowrap"
                 >
                   Deny Entry
                 </button>
@@ -635,86 +628,238 @@ export const CandidateVerification: React.FC = () => {
         )}
       </div>
 
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden space-y-4">
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
         <div className="p-3.5 sm:p-5 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4">
-          <div className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-xl">
+          <div className="grid grid-cols-2 sm:inline-flex items-center gap-1.5 bg-slate-100 p-1.5 rounded-xl w-full md:w-auto tabular-nums">
             <button
               type="button"
               onClick={() => setFilterStatus('all')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-between sm:justify-center gap-1.5 whitespace-nowrap ${
                 filterStatus === 'all'
                   ? 'bg-white text-slate-900 shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              All Candidates ({stats.total})
+              <span>All</span>
+              <span className="text-[11px] font-mono opacity-75">({stats.total})</span>
             </button>
             <button
               type="button"
               onClick={() => setFilterStatus('pending')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center space-x-1 ${
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-between sm:justify-center gap-1.5 whitespace-nowrap ${
                 filterStatus === 'pending'
                   ? 'bg-amber-500 text-white shadow-2xs'
                   : 'text-amber-800 hover:bg-amber-100/50'
               }`}
             >
-              <span>Pending Gate</span>
-              <span className="px-1.5 py-0.2 bg-white/20 rounded-full text-[10px]">{stats.pending}</span>
+              <span>Pending</span>
+              <span className="text-[11px] font-mono opacity-80">({stats.pending})</span>
             </button>
             <button
               type="button"
               onClick={() => setFilterStatus('verified')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center space-x-1 ${
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-between sm:justify-center gap-1.5 whitespace-nowrap ${
                 filterStatus === 'verified'
                   ? 'bg-emerald-600 text-white shadow-2xs'
                   : 'text-emerald-800 hover:bg-emerald-100/50'
               }`}
             >
               <span>Admitted</span>
-              <span className="px-1.5 py-0.2 bg-white/20 rounded-full text-[10px]">{stats.verified}</span>
+              <span className="text-[11px] font-mono opacity-80">({stats.verified})</span>
             </button>
             <button
               type="button"
               onClick={() => setFilterStatus('rejected')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center space-x-1 ${
+              className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-between sm:justify-center gap-1.5 whitespace-nowrap ${
                 filterStatus === 'rejected'
                   ? 'bg-rose-600 text-white shadow-2xs'
                   : 'text-rose-800 hover:bg-rose-100/50'
               }`}
             >
               <span>Denied</span>
-              <span className="px-1.5 py-0.2 bg-white/20 rounded-full text-[10px]">{stats.rejected}</span>
+              <span className="text-[11px] font-mono opacity-80">({stats.rejected})</span>
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full md:w-auto">
             {selectedCandidateIds.length > 0 && (
               <button
                 type="button"
                 onClick={() => handleBulkVerify('verified')}
                 disabled={actionLoading}
-                className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-1.5 cursor-pointer"
+                className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center justify-center space-x-1.5 cursor-pointer whitespace-nowrap"
               >
-                <Check className="w-3.5 h-3.5 stroke-[3]" />
+                <Check className="w-3.5 h-3.5 stroke-[3] shrink-0" />
                 <span>Admit Selected ({selectedCandidateIds.length})</span>
               </button>
             )}
 
             <div className="relative flex-1 sm:flex-initial min-w-0">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder="Filter by name, roll, email..."
-                className="pl-9 pr-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-800 focus:bg-white focus:outline-hidden w-full sm:w-64"
+                className="w-full sm:w-64 min-h-[44px] pl-9 pr-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-sm sm:text-xs text-slate-800 focus:bg-white focus:outline-hidden"
               />
             </div>
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+        {/* Mobile Select-All Bar */}
+        {candidates.length > 0 && (
+          <div className="md:hidden px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+            <label className="flex items-center space-x-2.5 font-bold text-slate-700 cursor-pointer min-h-[36px]">
+              <input
+                type="checkbox"
+                checked={candidates.length > 0 && selectedCandidateIds.length === candidates.length}
+                onChange={handleSelectAll}
+                className="w-5 h-5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span>Select All ({candidates.length})</span>
+            </label>
+            <span className="font-semibold text-slate-500 tabular-nums">
+              {selectedCandidateIds.length > 0 ? `${selectedCandidateIds.length} selected` : 'Gate Roster'}
+            </span>
+          </div>
+        )}
+
+        {/* Mobile Card View */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {candidates.length === 0 ? (
+            <div className="py-12 px-4 text-center text-slate-400">
+              <UserCheck className="w-10 h-10 mx-auto text-slate-300 mb-2" />
+              <p className="font-semibold text-slate-600 text-sm">No registered candidates found</p>
+              <p className="text-slate-400 text-xs mt-1">
+                Candidates will automatically appear here once registered.
+              </p>
+            </div>
+          ) : (
+            candidates.map((candidate) => {
+              const isSelected = selectedCandidateIds.includes(candidate.student_id);
+              const isVerified = candidate.verification_status === 'verified';
+              const isRejected = candidate.verification_status === 'rejected';
+
+              return (
+                <div
+                  key={candidate.student_id}
+                  className={`p-3.5 space-y-3 transition-colors ${isSelected ? 'bg-indigo-50/40' : 'bg-white'}`}
+                >
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex items-start space-x-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => handleSelectOne(candidate.student_id)}
+                        className="w-5 h-5 mt-1 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
+                      />
+                      <div
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 ${
+                          isVerified
+                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                            : isRejected
+                            ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                            : 'bg-slate-100 text-slate-700 border border-slate-200'
+                        }`}
+                      >
+                        {(candidate.student_name || 'C').slice(0, 2).toUpperCase()}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-bold text-sm text-slate-900 leading-tight truncate">
+                          {candidate.student_name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                          {candidate.email}
+                        </div>
+                        {candidate.mobile && (
+                          <div className="text-[11px] font-mono text-slate-500">{candidate.mobile}</div>
+                        )}
+                      </div>
+                    </div>
+
+                    <span className="font-mono font-bold text-xs text-slate-800 shrink-0 tabular-nums">
+                      {candidate.roll_number}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+                    {isVerified ? (
+                      <span className="inline-flex items-center space-x-1 font-bold text-emerald-700">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>Admitted</span>
+                      </span>
+                    ) : isRejected ? (
+                      <span className="inline-flex items-center space-x-1 font-bold text-rose-700">
+                        <ShieldAlert className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                        <span>Denied</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center space-x-1 font-bold text-amber-700">
+                        <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <span>Pending Gate</span>
+                      </span>
+                    )}
+
+                    <span className="text-slate-300">·</span>
+
+                    {candidate.seat_number ? (
+                      <span className="font-semibold text-slate-700 tabular-nums">
+                        Seat {candidate.seat_number}
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">Seat Unassigned</span>
+                    )}
+
+                    <span className="text-slate-300">·</span>
+
+                    {candidate.attempt_status === 'completed' ? (
+                      <span className="text-blue-700 font-semibold">Finished Test</span>
+                    ) : candidate.attempt_status === 'in_progress' ? (
+                      <span className="text-emerald-700 font-semibold">Inside Hall</span>
+                    ) : (
+                      <span className="text-slate-400">Not Started</span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-1">
+                    {!isVerified ? (
+                      <button
+                        type="button"
+                        onClick={() => handleVerifyCandidate(candidate.student_id, 'verified')}
+                        className="flex-1 min-h-[44px] px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition flex items-center justify-center space-x-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Check className="w-3.5 h-3.5 stroke-[3] shrink-0" />
+                        <span>Verify &amp; Admit</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleVerifyCandidate(candidate.student_id, 'pending')}
+                        className="flex-1 min-h-[44px] px-3 py-2 text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl text-xs transition font-bold cursor-pointer whitespace-nowrap"
+                      >
+                        Revoke Entry
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setAdmitCardCandidate(candidate)}
+                      className="min-h-[44px] px-3.5 py-2 text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-xl text-xs font-bold transition flex items-center justify-center space-x-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                    >
+                      <Printer className="w-3.5 h-3.5 shrink-0" />
+                      <span>Slip</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table View */}
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full min-w-[780px] text-left border-collapse text-xs">
             <thead>
               <tr className="bg-slate-50/80 border-b border-slate-200 text-slate-500 font-bold uppercase tracking-wider text-[11px]">
                 <th className="py-3 px-4 w-10 text-center">
@@ -791,13 +936,13 @@ export const CandidateVerification: React.FC = () => {
                         </div>
                       </td>
 
-                      <td className="py-3 px-4 font-mono font-bold text-slate-800">
+                      <td className="py-3 px-4 font-mono font-bold text-slate-800 tabular-nums">
                         {candidate.roll_number}
                       </td>
 
                       <td className="py-3 px-4">
                         {candidate.seat_number ? (
-                          <span className="font-semibold text-slate-800 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+                          <span className="font-semibold text-slate-800 tabular-nums">
                             {candidate.seat_number}
                           </span>
                         ) : (
@@ -808,38 +953,34 @@ export const CandidateVerification: React.FC = () => {
                       <td className="py-3 px-4">
                         {isVerified ? (
                           <div>
-                            <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                              <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                              <span>ADMITTED</span>
+                            <span className="inline-flex items-center space-x-1 text-[11px] font-bold text-emerald-700">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                              <span>Admitted</span>
                             </span>
                             {candidate.verified_at && !Number.isNaN(new Date(candidate.verified_at).getTime()) && (
-                              <div className="text-[10px] text-slate-400 mt-0.5">
+                              <div className="text-[10px] text-slate-400 mt-0.5 tabular-nums">
                                 {new Date(candidate.verified_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                               </div>
                             )}
                           </div>
                         ) : isRejected ? (
-                          <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-300">
-                            <ShieldAlert className="w-3 h-3 text-rose-600" />
-                            <span>DENIED</span>
+                          <span className="inline-flex items-center space-x-1 text-[11px] font-bold text-rose-700">
+                            <ShieldAlert className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                            <span>Denied</span>
                           </span>
                         ) : (
-                          <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
-                            <Clock className="w-3 h-3 text-amber-600" />
-                            <span>PENDING GATE</span>
+                          <span className="inline-flex items-center space-x-1 text-[11px] font-bold text-amber-700">
+                            <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                            <span>Pending Gate</span>
                           </span>
                         )}
                       </td>
 
                       <td className="py-3 px-4">
                         {candidate.attempt_status === 'completed' ? (
-                          <span className="text-indigo-700 font-bold bg-indigo-50 px-2 py-0.5 rounded text-[11px]">
-                            Finished Test
-                          </span>
+                          <span className="text-blue-700 font-semibold text-[11px]">Finished Test</span>
                         ) : candidate.attempt_status === 'in_progress' ? (
-                          <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded text-[11px] animate-pulse">
-                            Inside Hall (Writing)
-                          </span>
+                          <span className="text-emerald-700 font-semibold text-[11px]">Inside Hall (Writing)</span>
                         ) : (
                           <span className="text-slate-400 text-[11px]">Not Started</span>
                         )}
@@ -851,17 +992,17 @@ export const CandidateVerification: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => handleVerifyCandidate(candidate.student_id, 'verified')}
-                              className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg transition flex items-center space-x-1 cursor-pointer"
+                              className="min-h-[36px] px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg transition flex items-center space-x-1 cursor-pointer whitespace-nowrap"
                               title="Admit candidate into exam hall"
                             >
-                              <Check className="w-3.5 h-3.5 stroke-[3]" />
-                              <span>Verify & Admit</span>
+                              <Check className="w-3.5 h-3.5 stroke-[3] shrink-0" />
+                              <span>Verify &amp; Admit</span>
                             </button>
                           ) : (
                             <button
                               type="button"
                               onClick={() => handleVerifyCandidate(candidate.student_id, 'pending')}
-                              className="px-2 py-1 text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded-lg text-[11px] transition font-semibold cursor-pointer"
+                              className="min-h-[36px] px-2.5 py-1 text-slate-600 hover:text-amber-700 hover:bg-amber-50 rounded-lg text-[11px] transition font-semibold cursor-pointer whitespace-nowrap"
                               title="Revoke entry"
                             >
                               Revoke
@@ -871,10 +1012,10 @@ export const CandidateVerification: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setAdmitCardCandidate(candidate)}
-                            className="p-1.5 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-lg transition cursor-pointer"
+                            className="min-h-[36px] min-w-[36px] p-1.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition cursor-pointer flex items-center justify-center"
                             title="Print Admit / Entry Slip"
                           >
-                            <Printer className="w-3.5 h-3.5" />
+                            <Printer className="w-4 h-4" />
                           </button>
                         </div>
                       </td>

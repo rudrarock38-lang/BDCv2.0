@@ -1,0 +1,1028 @@
+# MASTER DEVELOPMENT PROMPT
+# BDC CBT — ADVANCED AI PDF VISUAL INTELLIGENCE & BILINGUAL PYQ EXTRACTION SYSTEM
+
+## 1. PROJECT CONTEXT — READ BEFORE CODING
+
+You are working on my existing project:
+
+**Begusarai Digital Centre (BDC) — CBT Examination Management System.**
+
+This is an existing, partially developed application. Do NOT create a new project, new application, or separate demo.
+
+First inspect the complete existing codebase, architecture, database, APIs, authentication, Admin Panel, question bank, PDF upload system, AI extraction queue, staging workflow, and student examination interface.
+
+Extend the existing application without breaking existing functionality.
+
+Existing technology may include:
+- React 19
+- TypeScript
+- Node.js
+- Express.js
+- SQLite using sql.js
+- Firebase / Firestore integration
+- Gemini AI SDK
+- Existing Admin Panel and Student Portal
+
+Verify the actual codebase before making assumptions about libraries or architecture.
+
+### Existing functionality that must remain safe
+
+- Admin authentication and sessions
+- Student authentication
+- Existing question bank
+- Question provenance and verification system
+- Historical examination records
+- Student examination results
+- Existing exam snapshots
+- Exam scheduling and management
+- Existing student examination UI
+- Existing PDF upload and extraction queue
+
+Do not delete, overwrite, reset, or damage existing records.
+
+The existing Phase 1 Safe Question Database Upgrade must remain intact.
+
+---
+
+# 2. MAIN OBJECTIVE
+
+Build a complete advanced AI-powered PDF Question Extraction and Visual Intelligence Engine.
+
+The system must extract examination questions from real SSC, Railway and other competitive examination PDFs.
+
+Supported examination categories:
+
+- SSC CGL
+- SSC CHSL
+- SSC MTS
+- SSC GD
+- Railway NTPC
+- Railway Group D
+- Other competitive examinations
+
+The system must support:
+
+1. Text-based PDFs.
+2. Scanned PDFs.
+3. Image-based PDFs.
+4. Response-sheet PDFs.
+5. PDFs containing diagrams and graphs.
+6. PDFs containing image-based answer options.
+7. Bilingual Hindi and English PDFs.
+8. Multi-column question layouts.
+9. Questions continuing across multiple pages.
+10. Multiple diagrams belonging to one question.
+
+The most important requirement:
+
+**The system must understand the visual structure of the complete question, not just extract text from the PDF.**
+
+It must identify which diagram belongs to which question and which images belong to which answer options.
+
+---
+
+# 3. REFERENCE PDF — REAL-WORLD EXTRACTION TEST
+
+Use the uploaded sample PDF:
+
+cgl-tier-1-0100-03-mar-2020.pdf
+
+This is an SSC CGL response-sheet-style PDF.
+
+The first four pages already demonstrate important cases:
+
+- Page 1, Question 1: Triangle-counting question with a geometric diagram.
+- Page 2, Question 3: Figure-based reasoning question with visual answer options.
+- Page 3, Question 6: Transparent-sheet folding question with a diagram.
+- Page 4, Question 11: Dice-based reasoning question with multiple dice positions.
+
+These examples must be used as mandatory regression tests.
+
+Do not assume all questions are text-based.
+
+Some question text and diagrams may exist only as rendered visual content. Therefore, ordinary PDF text extraction alone is insufficient.
+
+Process every page of the PDF, not just these four examples.
+
+---
+
+# 4. COMPLETE PDF PROCESSING PIPELINE
+
+Implement a robust multi-stage processing pipeline.
+
+## Stage A — PDF Upload and Validation
+
+Admin should be able to:
+
+- Upload one PDF.
+- Upload multiple PDFs.
+- View PDF filename.
+- View page count.
+- View file size.
+- View upload date.
+- View extraction status.
+- Retry failed extraction.
+- Cancel processing.
+- View extraction progress.
+
+Validate:
+- PDF integrity.
+- Password-protected PDFs.
+- Unsupported files.
+- Corrupted PDFs.
+- Extremely large files.
+- Duplicate uploads.
+
+Never silently discard a PDF.
+
+Keep the original uploaded PDF unchanged.
+
+## Stage B — Full-Page Rendering
+
+Render each PDF page at high resolution.
+
+Requirements:
+
+- High-resolution page rendering.
+- Support 300 DPI or higher where practical.
+- Preserve aspect ratio.
+- Avoid image distortion.
+- Support zoom.
+- Support scanned documents.
+- Support embedded images.
+- Support vector graphics.
+- Support Hindi and English text.
+
+Use suitable existing or compatible libraries such as:
+
+- PyMuPDF
+- PDFium
+- OpenCV
+- PaddleOCR
+- Gemini Vision
+
+Choose the most reliable architecture compatible with the existing project.
+
+If Python-based processing is required, implement it as a proper backend worker/service. Do not put heavy PDF processing inside the browser.
+
+## Stage C — Layout Detection
+
+Analyze the complete rendered page.
+
+Identify:
+
+- Question number.
+- Question boundaries.
+- Question text region.
+- Hindi text region.
+- English text region.
+- Answer option regions.
+- Main diagram.
+- Option diagrams.
+- Graphs.
+- Tables.
+- Mathematical expressions.
+- Figure-based content.
+- Page headers.
+- Page footers.
+- Response-sheet interface elements.
+
+Support:
+
+- Single-column layouts.
+- Two-column layouts.
+- Multiple questions per page.
+- Questions split across pages.
+- Diagrams above or below questions.
+- Images placed beside question text.
+- Image-based answer options.
+
+The system must detect the entire question block before separating its individual components.
+
+## Stage D — Question Block Cropping
+
+For every detected question, create:
+
+1. Complete question block crop.
+2. Question text crop.
+3. Main diagram crop.
+4. Option 1 image crop, if present.
+5. Option 2 image crop, if present.
+6. Option 3 image crop, if present.
+7. Option 4 image crop, if present.
+
+Maintain the correct relationship between every question and its visual assets.
+
+Never associate an image with a question only because it is physically nearby.
+
+Use page layout, visual relationships, OCR, question boundaries and AI vision analysis.
+
+When confidence is low, send the question to Admin Review instead of guessing.
+
+---
+
+# 5. ADVANCED IMAGE AND DIAGRAM EXTRACTION
+
+This is one of the most important parts of the system.
+
+Extract all original visual assets accurately.
+
+Support:
+
+- Geometry diagrams.
+- Triangle and square figures.
+- Circle diagrams.
+- Cube and dice diagrams.
+- Paper folding diagrams.
+- Mirror images.
+- Water images.
+- Embedded diagrams.
+- Graphs and charts.
+- Tables.
+- Maps.
+- Scientific illustrations.
+- Mathematical figures.
+- Image-based answer options.
+- Multiple images in one question.
+
+### Image extraction rules
+
+- Preserve original visual content.
+- Preserve aspect ratio.
+- Do not crop important diagram boundaries.
+- Do not remove labels, numbers, arrows or symbols.
+- Do not reduce image quality unnecessarily.
+- Keep original extracted image files.
+- Generate optimized preview versions separately.
+- Provide zoom support.
+
+### Hybrid diagram strategy
+
+Use this priority:
+
+1. Extract the original embedded image or vector graphic.
+2. If the original diagram is part of a page rendering, crop it from the high-resolution page.
+3. Preserve the original crop as the primary asset.
+4. If the original is unclear or damaged, optionally generate an AI-assisted reconstruction.
+5. Use deterministic SVG/programmatic reconstruction for suitable geometric diagrams.
+6. Never silently replace the original diagram with an AI-generated version.
+
+If reconstruction is generated, store it separately and label it:
+
+AI_RECONSTRUCTED
+
+The original asset must always remain accessible.
+
+### Visual quality validation
+
+Check:
+
+- Missing diagram parts.
+- Cropped labels.
+- Blurry images.
+- Incorrect aspect ratio.
+- Missing answer-option images.
+- Duplicate assets.
+- Wrong question association.
+
+Set a visual quality status for each asset:
+
+- HIGH
+- MEDIUM
+- LOW
+- NEEDS_REVIEW
+
+Do not automatically approve low-quality assets.
+
+---
+
+# 6. RESPONSE-SHEET CLEANING ENGINE
+
+The reference PDF contains candidate response-sheet interface elements.
+
+The system must distinguish actual examination content from candidate response information.
+
+### Elements to REMOVE from the clean CBT question
+
+- Green tick marks.
+- Red cross marks.
+- Chosen Option.
+- Answered status.
+- Not Answered status.
+- Marked for Review status.
+- Candidate-specific information.
+- Response-sheet navigation elements.
+- Unnecessary page headers and footers.
+- Other irrelevant response interface elements.
+
+These elements must not appear in the final student-facing question.
+
+### IMPORTANT: ANSWER EVIDENCE MUST BE PRESERVED SEPARATELY
+
+Do not permanently discard detected answer evidence.
+
+Create a separate answer-evidence record containing:
+
+- Source PDF ID.
+- Page number.
+- Question number.
+- Original question crop reference.
+- Detected chosen option.
+- Detected green tick.
+- Detected red cross.
+- Detection confidence.
+- Evidence image reference.
+- Admin verification status.
+
+### Critical answer validation rule
+
+**Chosen Option is the candidate's selected answer. It is NOT necessarily the correct answer.**
+
+Never automatically use Chosen Option as the correct answer.
+
+Green ticks and red crosses may provide answer-key evidence, but must not be accepted blindly.
+
+The system must:
+
+1. Detect the response indicators.
+2. Preserve their evidence.
+3. Determine whether the source provides reliable correctness information.
+4. Mark uncertain answers as NEEDS_REVIEW.
+5. Require Admin verification before publishing an answer when evidence is ambiguous or insufficient.
+
+Never fabricate correct answers.
+
+---
+
+# 7. BILINGUAL QUESTION EXTRACTION
+
+The final question bank must support Hindi and English.
+
+Each question should have:
+
+- English question text.
+- Hindi question text.
+- English options.
+- Hindi options.
+- Correct answer, if verified.
+- Explanation in English, if available.
+- Explanation in Hindi, if available.
+
+### Bilingual rules
+
+- Preserve the original meaning.
+- Do not mix Hindi and English accidentally.
+- Do not translate mathematical symbols incorrectly.
+- Preserve numerical values.
+- Preserve formulas.
+- Preserve units.
+- Preserve names and technical terms.
+- Preserve option order.
+
+If the source provides only one language, do not pretend that a verified translation already exists.
+
+A translation may be generated separately and must be marked as AI_TRANSLATED until reviewed.
+
+Use separate fields for Hindi and English content.
+
+---
+
+# 8. QUESTION AND OPTION IMAGE MAPPING
+
+Create a reliable visual association system.
+
+Every extracted question may have:
+
+- Zero or one main diagram.
+- Multiple main diagrams.
+- Multiple supporting images.
+- Zero or more option images.
+- Shared diagrams used by multiple questions.
+
+Required relationship:
+
+Question
+→ Main Diagram
+→ Supporting Image
+→ Option 1 Image
+→ Option 2 Image
+→ Option 3 Image
+→ Option 4 Image
+
+Do not assume that every question has exactly one image.
+
+Support one-to-many and many-to-many relationships where necessary.
+
+For shared diagrams, allow one original asset to be associated with multiple questions.
+
+Every visual asset must store:
+
+- Asset ID.
+- Source PDF ID.
+- Page number.
+- Bounding box coordinates.
+- Original image path or storage reference.
+- Preview image reference.
+- Asset type.
+- Image dimensions.
+- Image quality.
+- Extraction method.
+- Confidence score.
+- Approval status.
+
+---
+
+# 9. AI QUESTION EXTRACTION AND OCR
+
+Use a hybrid extraction approach.
+
+### Text extraction
+
+Extract native PDF text wherever available.
+
+### OCR
+
+Use OCR for scanned and image-based text.
+
+Support:
+
+- Hindi.
+- English.
+- Mathematical expressions.
+- Numbers.
+- Symbols.
+- Tables.
+- Question numbers.
+- Answer options.
+
+### AI Vision
+
+Use Gemini Vision or an equivalent supported model to analyze rendered page images and question crops.
+
+AI should help identify:
+
+- Question boundaries.
+- Question text.
+- Diagram regions.
+- Option image regions.
+- Question-image relationships.
+- Visual content type.
+- Missing or unclear content.
+
+### Extraction priority
+
+1. Native PDF text.
+2. Embedded images and vector graphics.
+3. OCR.
+4. Visual layout analysis.
+5. AI Vision.
+6. Admin correction.
+
+Cross-check extracted text against the original page image.
+
+Do not allow AI to invent missing question text, options, diagrams or answers.
+
+If content is unclear, mark it for review.
+
+---
+
+# 10. DATABASE ARCHITECTURE
+
+Inspect the existing database before making schema changes.
+
+Reuse existing question, provenance, verification and visual-related tables where appropriate.
+
+Create safe migrations only when necessary.
+
+Suggested data entities:
+
+### PDF Documents
+
+- id
+- filename
+- file_path
+- file_hash
+- file_size
+- page_count
+- exam_name
+- exam_date
+- upload_date
+- processing_status
+- extraction_progress
+- error_message
+
+### PDF Pages
+
+- id
+- pdf_id
+- page_number
+- rendered_image_path
+- page_width
+- page_height
+- processing_status
+
+### Extracted Questions
+
+- id
+- pdf_id
+- page_id
+- question_number
+- question_text_en
+- question_text_hi
+- subject
+- topic
+- difficulty
+- source_type
+- extraction_confidence
+- verification_status
+- content_hash
+
+### Question Options
+
+- id
+- question_id
+- option_label
+- option_text_en
+- option_text_hi
+- option_order
+
+### Visual Assets
+
+- id
+- pdf_id
+- page_id
+- asset_type
+- original_path
+- preview_path
+- bounding_box
+- width
+- height
+- extraction_method
+- quality_status
+- confidence
+- approval_status
+
+### Question Visual Associations
+
+- id
+- question_id
+- visual_asset_id
+- association_type
+- option_id
+- display_order
+- confidence
+- admin_verified
+
+### Answer Evidence
+
+- id
+- question_id
+- source_pdf_id
+- page_number
+- chosen_option
+- green_tick_detected
+- red_cross_detected
+- evidence_asset_id
+- confidence
+- verification_status
+- admin_notes
+
+### Extraction Jobs
+
+- id
+- pdf_id
+- job_status
+- current_stage
+- progress
+- total_pages
+- processed_pages
+- extracted_questions
+- failed_pages
+- retry_count
+- error_details
+- started_at
+- completed_at
+
+These are proposed logical structures. Adapt them to the existing schema instead of creating unnecessary duplicate tables.
+
+Use safe, idempotent database migrations.
+
+Do not modify historical exam results or existing question snapshots.
+
+---
+
+# 11. ADMIN PANEL — VISUAL EXTRACTION DASHBOARD
+
+Add a complete visual extraction management interface to the existing Admin Panel.
+
+Do not create a separate unrelated admin application.
+
+### PDF Dashboard
+
+Show:
+
+- Uploaded PDFs.
+- Processing status.
+- Total pages.
+- Total detected questions.
+- Successfully extracted questions.
+- Questions needing review.
+- Failed pages.
+- Extracted visual assets.
+- Extraction progress.
+
+### Question Review Interface
+
+For every extracted question, display:
+
+1. Original PDF page.
+2. Full question block crop.
+3. Extracted English question.
+4. Extracted Hindi question.
+5. Extracted answer options.
+6. Main diagram.
+7. Option images.
+8. Answer evidence separately.
+9. Confidence scores.
+10. Validation status.
+
+### Admin actions
+
+Admin must be able to:
+
+- Approve question.
+- Reject question.
+- Edit Hindi text.
+- Edit English text.
+- Edit options.
+- Edit correct answer.
+- Add explanation.
+- Replace an image.
+- Recrop a diagram.
+- Recrop an option image.
+- Reassign an image to another question.
+- Mark an image as shared.
+- Reorder images.
+- Delete an incorrect association.
+- Retry OCR.
+- Retry visual analysis.
+- Retry extraction for a page.
+- Compare original and extracted content.
+- View source PDF page.
+- View answer evidence.
+- Add verification notes.
+
+### Side-by-side comparison
+
+Create a visual review layout:
+
+LEFT:
+Original PDF page.
+
+MIDDLE:
+Detected question crop and extracted visual assets.
+
+RIGHT:
+Final clean bilingual CBT question preview.
+
+The Admin must be able to verify whether the final question matches the original source.
+
+Do not hide the original PDF during review.
+
+---
+
+# 12. QUESTION STAGING AND PUBLISHING
+
+Integrate extracted questions with the existing BDC Question Bank and staging workflow.
+
+The extraction process must not automatically publish unverified questions.
+
+Use statuses such as:
+
+- QUEUED
+- PROCESSING
+- EXTRACTED
+- NEEDS_REVIEW
+- VERIFIED
+- APPROVED
+- REJECTED
+- FAILED
+
+Publishing rules:
+
+- Question text must be available and valid.
+- Required options must be present.
+- Correct answer must be verified before publishing when the exam requires an answer key.
+- Required images must be correctly associated.
+- Low-confidence content must be reviewed.
+- Duplicate questions must be detected.
+- Provenance must be retained.
+
+Reuse the existing SHA-256 normalized content_hash duplicate detection and question verification mechanisms.
+
+Do not introduce a second conflicting verification system.
+
+---
+
+# 13. STUDENT EXAMINATION INTERFACE
+
+Approved questions must appear correctly in the existing student examination interface.
+
+Requirements:
+
+- Hindi and English display.
+- Original diagram display.
+- Supporting images.
+- Image-based answer options.
+- Responsive desktop layout.
+- Responsive mobile layout.
+- Image zoom.
+- Fit-to-screen viewing.
+- Correct aspect ratio.
+- No stretched diagrams.
+- Fast image loading.
+- Proper image caching.
+
+Only approved question content and approved visual associations should be visible to students.
+
+Do not show:
+
+- Green ticks.
+- Red crosses.
+- Chosen Option.
+- Candidate response-sheet information.
+- Internal answer evidence.
+- Admin verification information.
+- Extraction confidence scores.
+
+Do not break existing exam timer, navigation, answer selection, autosave, submission, scoring or result generation.
+
+---
+
+# 14. BACKGROUND PROCESSING AND PERFORMANCE
+
+PDF extraction may take significant time.
+
+Implement a reliable background job system compatible with the existing backend.
+
+Requirements:
+
+- Processing must continue independently of the Admin browser tab.
+- Refreshing the page must not lose job progress.
+- Admin logout must not corrupt an extraction job.
+- Google Drive token errors must not incorrectly log out the Admin.
+- Failed pages must be retryable.
+- Failed jobs must preserve completed work.
+- Avoid processing the same page repeatedly without reason.
+- Support large PDFs.
+- Process pages in controlled batches.
+- Apply rate limits to AI calls.
+- Handle API quota errors.
+- Handle timeouts.
+- Log errors with useful details.
+- Avoid duplicate question insertion.
+
+Use resumable processing and idempotent operations.
+
+Do not run the entire PDF extraction synchronously inside a single HTTP request.
+
+---
+
+# 15. STORAGE AND IMAGE OPTIMIZATION
+
+Store original PDFs and original extracted assets separately from optimized previews.
+
+Requirements:
+
+- Keep original PDF unchanged.
+- Keep original extracted images.
+- Generate optimized previews separately.
+- Use appropriate image formats.
+- Preserve transparency when required.
+- Preserve resolution.
+- Support zoom without relying only on low-resolution thumbnails.
+- Prevent unauthorized access to private uploaded files.
+- Validate file types and uploads.
+- Prevent unsafe file paths and file access.
+
+Do not store large image files directly in database rows unless the existing architecture requires it.
+
+Use the existing storage architecture wherever possible.
+
+---
+
+# 16. API INTEGRATION
+
+Inspect existing API routes before adding endpoints.
+
+Add or extend appropriate endpoints for:
+
+- PDF upload.
+- PDF listing.
+- PDF details.
+- Extraction job status.
+- Extraction retry.
+- Page rendering.
+- Extracted questions.
+- Visual asset listing.
+- Question-image associations.
+- Manual image mapping.
+- Question review.
+- Answer evidence review.
+- Question approval.
+- Question rejection.
+- Extraction logs.
+
+Use the existing authentication and authorization system.
+
+All Admin-only actions must require proper Admin permissions.
+
+Validate every request and handle errors consistently.
+
+Do not duplicate existing APIs unnecessarily.
+
+---
+
+# 17. SECURITY AND DATA INTEGRITY
+
+Implement:
+
+- Admin-only extraction management.
+- Secure file upload validation.
+- Safe storage paths.
+- Input validation.
+- SQL injection protection.
+- File access authorization.
+- API rate limiting where appropriate.
+- Error logging.
+- Duplicate processing protection.
+- Safe migration rollback strategy where practical.
+
+Never expose private answer evidence or internal extraction metadata through student-facing APIs.
+
+---
+
+# 18. MANDATORY TESTING
+
+Test the complete implementation against the uploaded sample PDF.
+
+At minimum, verify these reference cases:
+
+### Test 1 — Page 1, Question 1
+Triangle-counting question.
+
+Verify:
+- Question text extraction.
+- Main geometric diagram extraction.
+- Four answer options.
+- Correct image association.
+- Removal of response-sheet indicators.
+
+### Test 2 — Page 2, Question 3
+Figure-based reasoning question.
+
+Verify:
+- Question block detection.
+- Main diagram.
+- All visual answer options.
+- Correct option-image ordering.
+
+### Test 3 — Page 3, Question 6
+Transparent-sheet folding question.
+
+Verify:
+- Question text.
+- Original diagram.
+- All answer options.
+- Diagram clarity.
+- No missing visual content.
+
+### Test 4 — Page 4, Question 11
+Dice-based reasoning question.
+
+Verify:
+- All dice positions.
+- Correct diagram extraction.
+- Complete question block.
+- Correct option association.
+
+### Test 5 — Response-sheet cleaning
+
+Verify:
+- Green tick removed from clean question.
+- Red cross removed from clean question.
+- Chosen Option removed from clean question.
+- Candidate-specific status removed.
+- Answer evidence preserved separately.
+- Chosen Option is never treated as correct answer automatically.
+
+### Test 6 — Bilingual output
+
+Verify Hindi and English text independently.
+
+### Test 7 — Multi-page processing
+
+Process all pages of the uploaded sample PDF.
+
+Verify that questions are not missed, duplicated or assigned incorrect images.
+
+### Test 8 — Manual correction
+
+Test recropping, reassignment, reordering, approval and rejection.
+
+### Test 9 — Existing functionality
+
+Verify that existing Admin login, Student login, Question Bank, Exam Management, historical results and student examination workflows still work.
+
+### Test 10 — Retry and recovery
+
+Simulate failed OCR, failed AI calls, network interruptions and browser refresh.
+
+Verify that completed extraction work is preserved.
+
+---
+
+# 19. IMPLEMENTATION REQUIREMENTS
+
+Do not stop after generating a plan or describing an architecture.
+
+Actually inspect and implement the changes in the existing project.
+
+Work through all required components:
+
+1. PDF processing backend.
+2. Full-page rendering.
+3. OCR and bilingual text extraction.
+4. Visual question detection.
+5. Diagram and image extraction.
+6. Option-image extraction.
+7. Response-sheet cleaning.
+8. Answer evidence preservation.
+9. Question-image association.
+10. Database migrations.
+11. Background processing.
+12. Admin visual review dashboard.
+13. Question staging integration.
+14. Student interface integration.
+15. Testing and regression verification.
+
+If an external dependency, API key or service is required, identify it clearly and implement safe configuration handling.
+
+Do not pretend an unavailable service is working.
+
+Do not create fake extraction results.
+
+Do not use placeholder images as if they were real extracted diagrams.
+
+Do not mark tests as passed unless they have actually been executed.
+
+If some part cannot be completed because of a missing API key, dependency, environment variable or service, complete all independent work and clearly report the remaining blocker.
+
+---
+
+# 20. FINAL ACCEPTANCE CRITERIA
+
+The system will be considered complete only when:
+
+1. Admin can upload the actual SSC CGL sample PDF.
+2. The backend can process all pages.
+3. Questions are detected from both text and rendered visual content.
+4. Hindi and English content is extracted correctly where present.
+5. Main diagrams are extracted.
+6. Image-based options are extracted.
+7. Each visual asset is associated with the correct question.
+8. Response-sheet indicators are removed from clean questions.
+9. Answer evidence is preserved separately.
+10. Chosen Option is never automatically considered the correct answer.
+11. Admin can inspect and correct extraction results.
+12. Admin can approve verified questions into the existing Question Bank.
+13. Approved questions render correctly in student exams.
+14. Existing authentication, results and examination functionality remain intact.
+15. Extraction can resume after failure or browser refresh.
+16. No historical data is damaged.
+
+# 21. FINAL REPORT REQUIRED
+
+After implementation, provide a clear report containing:
+
+- Existing architecture inspected.
+- Files created.
+- Files modified.
+- Database migrations added.
+- New API routes.
+- New Admin Panel features.
+- PDF processing pipeline.
+- OCR and AI integration.
+- Diagram extraction implementation.
+- Response-sheet cleaning implementation.
+- Answer evidence handling.
+- Student interface changes.
+- Tests actually executed.
+- Test results.
+- Known limitations.
+- Any required API keys or environment variables.
+- Any remaining work.
+
+Most importantly, show actual extraction results from the uploaded sample PDF, including the reference questions from pages 1–4.
+
+**FINAL INSTRUCTION: Build this as a production-oriented extension of the existing BDC CBT application. Preserve existing functionality and data. Prioritize accurate question extraction, original diagram preservation, correct image-to-question mapping, bilingual content, and Admin verification over extraction speed.**

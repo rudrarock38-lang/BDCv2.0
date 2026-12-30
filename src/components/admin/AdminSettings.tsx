@@ -1,13 +1,16 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../api/client';
+import { syncSettingsToFirestore } from '../../lib/firestoreSync';
 import {
   Save,
   CheckCircle2,
   Database,
   ShieldCheck,
   Sliders,
-  AlertCircle
+  AlertCircle,
+  Calculator as CalculatorIcon
 } from 'lucide-react';
+import { LocalBackupCard } from './LocalBackupCard';
 
 export const AdminSettings: React.FC = () => {
   const [settings, setSettings] = useState<Record<string, string>>({
@@ -16,7 +19,8 @@ export const AdminSettings: React.FC = () => {
     default_marks: '1.0',
     default_negative_marks: '0.25',
     allow_student_registration: 'true',
-    show_result_immediately: 'true'
+    show_result_immediately: 'true',
+    student_calculator_enabled: 'true'
   });
 
   const [loading, setLoading] = useState(true);
@@ -48,6 +52,7 @@ export const AdminSettings: React.FC = () => {
     setError(null);
     try {
       await api.updateSettings(settings);
+      void syncSettingsToFirestore(settings);
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 4000);
     } catch (err: any) {
@@ -70,15 +75,20 @@ export const AdminSettings: React.FC = () => {
     <div className="p-3.5 sm:p-6 lg:p-8 space-y-5 sm:space-y-6 max-w-4xl mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-black text-slate-900 tracking-tight">System Settings</h1>
+          <div className="text-[11px] font-mono font-bold uppercase tracking-wider text-blue-700">
+            Portal Policies & Defaults
+          </div>
+          <h1 className="text-2xl sm:text-[28px] font-display font-extrabold text-slate-900 tracking-tight mt-0.5">
+            System Settings
+          </h1>
           <p className="text-xs text-slate-500 mt-0.5">
             Configure examination defaults, registration policies, and database parameters.
           </p>
         </div>
 
         {savedSuccess && (
-          <div className="px-3 py-1.5 rounded-xl bg-emerald-100 text-emerald-800 text-xs font-bold flex items-center space-x-1.5 border border-emerald-200">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+          <div className="px-3.5 py-2 rounded-xl bg-emerald-50 text-emerald-800 text-xs font-bold flex items-center space-x-1.5 border border-emerald-200 whitespace-nowrap">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>Settings Successfully Saved!</span>
           </div>
         )}
@@ -107,7 +117,7 @@ export const AdminSettings: React.FC = () => {
                 type="text"
                 value={settings.site_title || ''}
                 onChange={(e) => setSettings({ ...settings, site_title: e.target.value })}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
               />
             </div>
 
@@ -119,7 +129,7 @@ export const AdminSettings: React.FC = () => {
                 type="number"
                 value={settings.default_exam_duration || '60'}
                 onChange={(e) => setSettings({ ...settings, default_exam_duration: e.target.value })}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
               />
             </div>
 
@@ -132,7 +142,7 @@ export const AdminSettings: React.FC = () => {
                 step="0.25"
                 value={settings.default_marks || '1.0'}
                 onChange={(e) => setSettings({ ...settings, default_marks: e.target.value })}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
               />
             </div>
 
@@ -145,7 +155,7 @@ export const AdminSettings: React.FC = () => {
                 step="0.05"
                 value={settings.default_negative_marks || '0.25'}
                 onChange={(e) => setSettings({ ...settings, default_negative_marks: e.target.value })}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
               />
             </div>
           </div>
@@ -158,7 +168,7 @@ export const AdminSettings: React.FC = () => {
           </h3>
 
           <div className="space-y-3">
-            <label className="flex items-start space-x-3 p-3.5 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer bg-slate-50/50">
+            <label className="flex items-start space-x-3 p-3.5 min-h-[48px] rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer bg-slate-50/50">
               <input
                 type="checkbox"
                 checked={settings.student_reg_otp_enabled !== 'false'}
@@ -168,13 +178,13 @@ export const AdminSettings: React.FC = () => {
                     student_reg_otp_enabled: e.target.checked ? 'true' : 'false'
                   })
                 }
-                className="rounded text-indigo-600 focus:ring-indigo-500 mt-0.5"
+                className="w-5 h-5 rounded text-indigo-600 focus:ring-indigo-500 mt-0.5 shrink-0"
               />
-              <div className="flex-1">
-                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                  <strong className="text-slate-800 block text-xs">Mandatory Student Registration OTP Verification</strong>
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${settings.student_reg_otp_enabled !== 'false' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
-                    {settings.student_reg_otp_enabled !== 'false' ? 'OTP Enforced' : 'OTP Disabled (Direct Login)'}
+              <div className="flex-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-x-1.5">
+                  <strong className="text-slate-800 text-xs">Mandatory Student Registration OTP Verification</strong>
+                  <span className={`text-[11px] font-bold uppercase tracking-wider ${settings.student_reg_otp_enabled !== 'false' ? 'text-emerald-700' : 'text-amber-700'}`}>
+                    · {settings.student_reg_otp_enabled !== 'false' ? 'OTP Enforced' : 'OTP Disabled'}
                   </span>
                 </div>
                 <span className="text-slate-500 text-[11px] block mt-0.5 leading-relaxed">
@@ -183,7 +193,7 @@ export const AdminSettings: React.FC = () => {
               </div>
             </label>
 
-            <label className="flex items-center space-x-3 p-3 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer">
+            <label className="flex items-start sm:items-center space-x-3 p-3.5 min-h-[48px] rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer">
               <input
                 type="checkbox"
                 checked={settings.allow_student_registration === 'true'}
@@ -193,9 +203,9 @@ export const AdminSettings: React.FC = () => {
                     allow_student_registration: e.target.checked ? 'true' : 'false'
                   })
                 }
-                className="rounded text-indigo-600 focus:ring-indigo-500"
+                className="w-5 h-5 rounded text-indigo-600 focus:ring-indigo-500 mt-0.5 sm:mt-0 shrink-0"
               />
-              <div>
+              <div className="min-w-0">
                 <strong className="text-slate-800 block">Allow Student Self-Registration</strong>
                 <span className="text-slate-500 text-[11px]">
                   Enables candidate sign-up with auto-generated Roll Numbers from the login screen.
@@ -203,7 +213,7 @@ export const AdminSettings: React.FC = () => {
               </div>
             </label>
 
-            <label className="flex items-center space-x-3 p-3 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer">
+            <label className="flex items-start sm:items-center space-x-3 p-3.5 min-h-[48px] rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer">
               <input
                 type="checkbox"
                 checked={settings.show_result_immediately === 'true'}
@@ -213,15 +223,60 @@ export const AdminSettings: React.FC = () => {
                     show_result_immediately: e.target.checked ? 'true' : 'false'
                   })
                 }
-                className="rounded text-indigo-600 focus:ring-indigo-500"
+                className="w-5 h-5 rounded text-indigo-600 focus:ring-indigo-500 mt-0.5 sm:mt-0 shrink-0"
               />
-              <div>
+              <div className="min-w-0">
                 <strong className="text-slate-800 block">Display Results Immediately on Submission</strong>
                 <span className="text-slate-500 text-[11px]">
                   If checked, candidates immediately view their score, rank, and solutions after test submission.
                 </span>
               </div>
             </label>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 min-h-[48px] rounded-xl border border-slate-200 bg-slate-50/50">
+              <div className="flex items-start space-x-3 min-w-0">
+                <CalculatorIcon className={`w-5 h-5 mt-0.5 shrink-0 ${settings.student_calculator_enabled !== 'false' ? 'text-blue-600' : 'text-slate-400'}`} />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-1.5">
+                    <strong className="text-slate-800 text-xs">Student Exam Calculator (Math &amp; Reasoning)</strong>
+                    <span
+                      className={`text-[11px] font-bold uppercase tracking-wider ${
+                        settings.student_calculator_enabled !== 'false' ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      · {settings.student_calculator_enabled !== 'false' ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <span className="text-slate-500 text-[11px] block mt-0.5 leading-relaxed">
+                    Master switch for the built-in CBT calculator during student exams. When turned OFF, the calculator is hidden across all exams.
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  const next = settings.student_calculator_enabled === 'false';
+                  setSettings((prev) => ({ ...prev, student_calculator_enabled: next ? 'true' : 'false' }));
+                  setError(null);
+                  try {
+                    await api.toggleCalculatorSetting(next);
+                    void syncSettingsToFirestore({ student_calculator_enabled: next ? 'true' : 'false' });
+                    setSavedSuccess(true);
+                    setTimeout(() => setSavedSuccess(false), 3000);
+                  } catch (err: any) {
+                    setError(err.message || 'Failed to update calculator setting');
+                  }
+                }}
+                className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold border transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  settings.student_calculator_enabled !== 'false'
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
+                    : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
+                }`}
+              >
+                {settings.student_calculator_enabled !== 'false' ? 'Calculator: ON (Click to Turn OFF)' : 'Calculator: OFF (Click to Turn ON)'}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -243,13 +298,15 @@ export const AdminSettings: React.FC = () => {
           <button
             type="submit"
             disabled={saving}
-            className="w-full sm:w-auto justify-center min-h-[42px] px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black rounded-xl shadow-xs transition disabled:opacity-50 flex items-center space-x-2 cursor-pointer"
+            className="w-full sm:w-auto justify-center min-h-[46px] px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black rounded-xl shadow-xs transition disabled:opacity-50 flex items-center space-x-2 cursor-pointer whitespace-nowrap"
           >
-            <Save className="w-4 h-4" />
+            <Save className="w-4 h-4 shrink-0" />
             <span>{saving ? 'Saving...' : 'Save Configuration'}</span>
           </button>
         </div>
       </form>
+
+      <LocalBackupCard />
     </div>
   );
 };

@@ -77,6 +77,12 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
   const [hasSmtpPassword, setHasSmtpPassword] = useState(true);
   const [pendingRegistrations, setPendingRegistrations] = useState<any[]>([]);
   const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [approvingAll, setApprovingAll] = useState(false);
+
+  // Quick 4-Field Access & Approval Policy State
+  const [quick4FieldEnabled, setQuick4FieldEnabled] = useState(false);
+  const [approvalRequired, setApprovalRequired] = useState(true);
+  const [savingQuickAccess, setSavingQuickAccess] = useState(false);
 
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
@@ -272,12 +278,67 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
     }
   };
 
+  const handleApproveAllPending = async () => {
+    if (pendingRegistrations.length === 0) return;
+    setApprovingAll(true);
+    try {
+      const data = await api.approveAllPendingRegistrations();
+      showToast('success', data.message || 'All pending students approved & activated!');
+      await loadPendingRegistrations();
+      await loadStudents();
+    } catch (e: any) {
+      showToast('error', e.message || 'Failed to approve all pending students');
+    } finally {
+      setApprovingAll(false);
+    }
+  };
+
   const loadOtpSetting = async () => {
     try {
       const s = await api.getSettings();
       setOtpEnabled(s.student_reg_otp_enabled !== 'false');
+      setQuick4FieldEnabled(s.quick_4field_reg_enabled === 'true');
+      setApprovalRequired(s.student_approval_required !== 'false');
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const handleToggleQuick4Field = async () => {
+    setSavingQuickAccess(true);
+    try {
+      const nextVal = !quick4FieldEnabled;
+      const res = await api.updateQuickAccessSettings({ quick_4field_reg_enabled: nextVal });
+      setQuick4FieldEnabled(res.quick_4field_reg_enabled);
+      showToast(
+        'success',
+        res.quick_4field_reg_enabled
+          ? 'Quick 4-Field Mode enabled! Students can now register & login using Name, Mobile, Email & Target Exam.'
+          : 'Quick 4-Field Mode turned off. Standard Login / Registration restored.'
+      );
+    } catch (err: any) {
+      showToast('error', err.message || 'Failed to update Quick 4-Field Mode');
+    } finally {
+      setSavingQuickAccess(false);
+    }
+  };
+
+  const handleToggleApprovalRequired = async () => {
+    setSavingQuickAccess(true);
+    try {
+      const nextVal = !approvalRequired;
+      const res = await api.updateQuickAccessSettings({ student_approval_required: nextVal });
+      setApprovalRequired(res.student_approval_required);
+      showToast(
+        'success',
+        res.student_approval_required
+          ? 'Admin Approval enabled: new 4-field student profiles will wait in the Pending queue.'
+          : 'Admin Approval disabled: new 4-field student profiles will activate immediately.'
+      );
+    } catch (err: any) {
+      showToast('error', err.message || 'Failed to update approval policy');
+    } finally {
+      setSavingQuickAccess(false);
     }
   };
 
@@ -527,29 +588,35 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
   return (
     <div className="p-3.5 sm:p-6 lg:p-8 space-y-5 sm:space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">Student Management</h1>
+          <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-blue-700 block">
+            Candidate Directory
+          </span>
+          <h1 className="font-display text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight mt-0.5">
+            Student Management
+          </h1>
           <p className="text-xs text-slate-500 mt-0.5">
             Register students, manage credentials, view test attempts and performance.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 w-full sm:w-auto">
           <button
             onClick={() => setShowBulkUploadModal(true)}
-            className="min-h-[42px] flex-1 sm:flex-initial justify-center px-4 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer"
+            className="min-h-[44px] justify-center px-3.5 sm:px-4 py-2.5 bg-slate-900 hover:bg-slate-800 active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <FileSpreadsheet className="w-4 h-4 shrink-0" />
-            <span>Bulk Import & Generate Admit Cards</span>
+            <span className="sm:hidden">Bulk Import</span>
+            <span className="hidden sm:inline">Bulk Import &amp; Admit Cards</span>
           </button>
 
           <button
             onClick={handleOpenAdd}
-            className="min-h-[42px] flex-1 sm:flex-initial justify-center px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer"
+            className="min-h-[44px] justify-center px-3.5 sm:px-4 py-2.5 bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4 shrink-0" />
-            <span>Add Single Student</span>
+            <span>Add Student</span>
           </button>
         </div>
       </div>
@@ -581,107 +648,160 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
         </div>
       )}
 
-      {/* Center Exam Allocation & Seat Visibility Control Banner */}
-      <div className="bg-gradient-to-r from-indigo-900 via-blue-900 to-slate-900 text-white p-4 sm:p-5 rounded-2xl sm:rounded-3xl shadow-lg border border-indigo-700/50 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-start space-x-3.5 max-w-2xl">
-          <div className="w-11 h-11 rounded-2xl bg-white/10 border border-white/20 flex items-center justify-center shrink-0 mt-0.5">
-            <Lock className="w-5 h-5 text-indigo-300" />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-extrabold text-sm sm:text-base text-white">
-                Seat-Wise Custom Exam Visibility Control:
-              </span>
-              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${
-                accessMode === 'strict_assigned'
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'bg-emerald-400 text-slate-950'
-              }`}>
-                {accessMode === 'strict_assigned' ? 'Strict Seat Mode (Locked)' : 'Custom / Open Access Mode'}
-              </span>
+      {/* Center Seat Visibility & Registration Security Grid */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
+        <div className="bg-[#0F172A] bg-arch-grid text-white p-4 sm:p-5 rounded-2xl shadow-sm border border-slate-800 flex flex-col justify-between gap-4">
+          <div className="flex items-start space-x-3.5">
+            <div className="w-10 h-10 rounded-xl bg-white/10 border border-white/15 flex items-center justify-center shrink-0 mt-0.5">
+              <Lock className="w-4 h-4 text-blue-300" />
             </div>
-            <p className="text-xs text-indigo-200 mt-1 leading-relaxed">
-              {accessMode === 'strict_assigned'
-                ? 'Strict Center Mode is ON: Candidates can ONLY view the exact test allocated to their desk/roll number by admin. All other exams are hidden automatically.'
-                : 'Custom Mode is ON: When you assign a specific test to a candidate (e.g. SSC CGL on Seat 1, Railway on Seat 2), other exams are hidden for that candidate. Unassigned candidates see all published exams.'}
-            </p>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="font-display font-bold text-sm sm:text-base text-white">
+                  Seat-Wise Exam Visibility
+                </h2>
+                <span className={`text-[11px] font-bold uppercase tracking-wider ${
+                  accessMode === 'strict_assigned' ? 'text-amber-300' : 'text-emerald-300'
+                }`}>
+                  · {accessMode === 'strict_assigned' ? 'Strict Seat Mode' : 'Open Custom Access'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                {accessMode === 'strict_assigned'
+                  ? 'Candidates only see the test allocated to their desk/roll number. All other exams are hidden.'
+                  : 'Assigned candidates see only their allocated test; unassigned candidates see all published exams.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end">
+            <button
+              type="button"
+              onClick={handleToggleAccessMode}
+              disabled={togglingAccessMode}
+              className={`w-full sm:w-auto justify-center min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold transition flex items-center space-x-2 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                accessMode === 'strict_assigned'
+                  ? 'bg-white hover:bg-slate-100 text-slate-900 active:scale-[0.98]'
+                  : 'bg-blue-600 hover:bg-blue-500 text-white active:scale-[0.98]'
+              }`}
+            >
+              <Sliders className="w-4 h-4 shrink-0" />
+              <span>
+                {togglingAccessMode
+                  ? 'Switching...'
+                  : accessMode === 'strict_assigned'
+                  ? 'Switch to Custom Mode'
+                  : 'Enable Strict Seat Mode'}
+              </span>
+            </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={handleToggleAccessMode}
-            disabled={togglingAccessMode}
-            className={`min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold transition flex items-center space-x-2 cursor-pointer shadow-xs disabled:opacity-50 ${
-              accessMode === 'strict_assigned'
-                ? 'bg-white hover:bg-slate-100 text-slate-900 active:scale-[0.98]'
-                : 'bg-indigo-600 hover:bg-indigo-500 text-white border border-indigo-400/30 active:scale-[0.98]'
-            }`}
-          >
-            <Sliders className="w-4 h-4" />
-            <span>
-              {togglingAccessMode
-                ? 'Switching...'
-                : accessMode === 'strict_assigned'
-                ? 'Switch to Custom Mode'
-                : 'Enable Strict Seat Mode'}
-            </span>
-          </button>
+        {/* Registration Security & OTP Policy Control */}
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-2xs flex flex-col justify-between gap-4">
+          <div className="flex items-start space-x-3.5">
+            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${otpEnabled ? 'bg-emerald-50 text-emerald-600 border border-emerald-200' : 'bg-amber-50 text-amber-600 border border-amber-200'}`}>
+              <ShieldCheck className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="font-display font-bold text-slate-900 text-sm sm:text-base">
+                  Registration OTP Security
+                </h2>
+                <span className={`text-[11px] font-bold uppercase tracking-wider ${otpEnabled ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  · {otpEnabled ? 'OTP Required' : 'Direct Sign-Up'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                {otpEnabled
+                  ? 'Candidates must verify a 6-digit email OTP code before account activation and login.'
+                  : 'Candidates can register and log in immediately without email OTP verification.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5">
+            {otpMsg && (
+              <span className="text-[11px] font-bold text-emerald-600">
+                {otpMsg}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleToggleRegOtp}
+              disabled={togglingOtp}
+              className={`w-full sm:w-auto justify-center min-h-[44px] px-4 py-2 rounded-xl text-xs font-bold transition flex items-center space-x-2 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                otpEnabled
+                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200'
+                  : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+              }`}
+            >
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span>
+                {togglingOtp
+                  ? 'Updating...'
+                  : otpEnabled
+                  ? 'Turn OFF OTP'
+                  : 'Turn ON OTP Verification'}
+              </span>
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Registration Security & OTP Policy Control Banner */}
-      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-2xs flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center space-x-3.5">
-          <div className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${otpEnabled ? 'bg-emerald-50 text-emerald-600 border border-emerald-200' : 'bg-amber-50 text-amber-600 border border-amber-200'}`}>
-            <ShieldCheck className="w-5 h-5" />
+      {/* Quick 4-Field Registration & Admin Approval Control */}
+      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start space-x-3.5 max-w-2xl">
+          <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${quick4FieldEnabled ? 'bg-blue-50 text-blue-600 border border-blue-200' : 'bg-slate-100 text-slate-500 border border-slate-200'}`}>
+            <CheckSquare className="w-4 h-4" />
           </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2.5">
-              <span className="font-bold text-slate-900 text-xs sm:text-sm">Candidate Registration OTP Security:</span>
-              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${otpEnabled ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' : 'bg-amber-100 text-amber-800 border border-amber-200'}`}>
-                {otpEnabled ? 'OTP Verification Required' : 'Direct Sign-Up (No OTP)'}
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <h2 className="font-display font-bold text-slate-900 text-sm sm:text-base">
+                Quick 4-Field Access &amp; Approval
+              </h2>
+              <span className={`text-[11px] font-bold uppercase tracking-wider ${quick4FieldEnabled ? 'text-blue-700' : 'text-slate-500'}`}>
+                · {quick4FieldEnabled ? '4-Field Mode ON' : 'Standard Mode'}
               </span>
             </div>
-            <p className="text-[11px] text-slate-500 mt-0.5">
-              {otpEnabled
-                ? 'When candidates register, they must verify a 6-digit OTP code sent to their email before account activation and terminal login.'
-                : 'Candidates can register and log in instantly without OTP verification.'}
+            <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+              When enabled, students register once with <strong>Name, Mobile, Email, and Target Exam</strong> (duplicate email or mobile blocked). Once approved, they sign in using only <strong>Name and Mobile Number</strong>.
             </p>
           </div>
         </div>
 
-        <div className="w-full sm:w-auto flex flex-wrap items-center gap-2">
-          {otpMsg && (
-            <span className="text-[11px] font-bold text-emerald-600 animate-in fade-in">
-              {otpMsg}
-            </span>
-          )}
+        <div className="flex flex-wrap items-center gap-2.5 lg:justify-end">
           <button
             type="button"
-            onClick={handleToggleRegOtp}
-            disabled={togglingOtp}
-            className={`w-full sm:w-auto justify-center min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold transition flex items-center space-x-2 cursor-pointer disabled:opacity-50 ${
-              otpEnabled
-                ? 'bg-amber-50 hover:bg-amber-100 active:bg-amber-200 text-amber-800 border border-amber-200 shadow-2xs'
-                : 'bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white shadow-xs'
+            onClick={handleToggleQuick4Field}
+            disabled={savingQuickAccess}
+            className={`min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+              quick4FieldEnabled
+                ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-xs'
+                : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200'
             }`}
           >
-            <ShieldCheck className="w-4 h-4 shrink-0" />
-            <span>
-              {togglingOtp
-                ? 'Updating...'
-                : otpEnabled
-                ? 'Turn OFF OTP (Allow Direct Sign-Up)'
-                : 'Turn ON OTP Verification'}
-            </span>
+            <span>{quick4FieldEnabled ? '4-Field Mode: ON' : 'Enable 4-Field Mode'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleApprovalRequired}
+            disabled={savingQuickAccess}
+            className={`min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+              approvalRequired
+                ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300'
+                : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span>{approvalRequired ? 'Approval: Required' : 'Approval: Auto-Active'}</span>
           </button>
         </div>
       </div>
 
       {/* Notice: If OTP is enforced but Gmail App Password is not yet saved */}
-      {otpEnabled && !hasSmtpPassword && (
+      {otpEnabled && !quick4FieldEnabled && !hasSmtpPassword && (
         <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex items-start space-x-3.5 shadow-2xs">
           <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
           <div className="flex-1 space-y-1">
@@ -690,7 +810,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
               <span className="px-2 py-0.5 rounded bg-amber-200/80 text-[10px] uppercase font-bold text-amber-900">Important</span>
             </div>
             <p className="text-[11px] text-amber-800 leading-relaxed">
-              Google/Gmail requires a 16-character <strong>Gmail App Password</strong> to allow our server to send emails to external candidate inboxes from <code>rudrarock38@gmail.com</code>.
+              Google/Gmail requires a 16-character <strong>Gmail App Password</strong> to allow our server to send emails to external candidate inboxes from your configured Gmail account.
               Until this is configured in the <strong>Gmail Mailer</strong> tab, emails cannot reach students&apos; real Gmail addresses.
             </p>
             <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
@@ -711,27 +831,68 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
 
       {/* Pending Student Registrations Queue */}
       {pendingRegistrations.length > 0 && (
-        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-indigo-200 shadow-2xs space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center space-x-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse"></span>
-              <h3 className="font-bold text-slate-950 text-xs sm:text-sm">
-                Candidates Awaiting Email Verification ({pendingRegistrations.length})
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-amber-200 shadow-2xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div>
+              <h3 className="font-display font-bold text-slate-950 text-sm sm:text-base tabular-nums">
+                Pending Student Approvals ({pendingRegistrations.length})
               </h3>
+              <p className="text-[11px] text-slate-500">
+                Approve individually or approve every pending student in one click.
+              </p>
             </div>
-            <span className="text-[11px] text-slate-500">
-              Students who registered and are pending verification
-            </span>
+            <button
+              type="button"
+              onClick={handleApproveAllPending}
+              disabled={approvingAll || pendingRegistrations.length === 0}
+              className="min-h-[40px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shadow-xs disabled:opacity-50"
+            >
+              <CheckCircle className="w-4 h-4 shrink-0" />
+              <span>{approvingAll ? 'Approving All...' : `Approve All (${pendingRegistrations.length})`}</span>
+            </button>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[600px] text-xs text-left">
+
+          <div className="md:hidden divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+            {pendingRegistrations.map((p: any) => (
+              <div key={p.id || p.email} className="p-3.5 space-y-2.5 bg-white">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 text-sm">{p.name}</div>
+                    <div className="text-[11px] text-slate-600 font-mono break-all">
+                      {p.email}{p.mobile ? ` · ${p.mobile}` : ''}
+                    </div>
+                    {p.target_exam && (
+                      <div className="text-[11px] text-blue-700 font-semibold mt-0.5">
+                        Exam: {p.target_exam}
+                      </div>
+                    )}
+                  </div>
+                  <span className="font-bold text-amber-700 text-[11px] shrink-0">
+                    Pending
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleApprovePending(p)}
+                  disabled={approvingId === p.id || approvingAll}
+                  className="w-full min-h-[44px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs transition cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  {approvingId === p.id ? 'Approving...' : 'Approve & Activate Student'}
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto">
+            <table className="w-full min-w-[680px] text-xs text-left">
               <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
                 <tr>
-                  <th className="p-3">Candidate Full Name</th>
-                  <th className="p-3">Gmail / Email</th>
+                  <th className="p-3">Candidate Name</th>
+                  <th className="p-3">Email</th>
                   <th className="p-3">Mobile</th>
-                  <th className="p-3">Email Status</th>
-                  <th className="p-3 text-right">Quick Admin Action</th>
+                  <th className="p-3">Target Exam</th>
+                  <th className="p-3">Status</th>
+                  <th className="p-3 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -740,20 +901,20 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                     <td className="p-3 font-bold text-slate-900">{p.name}</td>
                     <td className="p-3 text-slate-600 font-mono text-[11px]">{p.email}</td>
                     <td className="p-3 text-slate-500">{p.mobile || '—'}</td>
+                    <td className="p-3 text-blue-700 font-semibold">{p.target_exam || '—'}</td>
                     <td className="p-3">
-                      <span className="font-bold text-amber-800 bg-amber-50 px-2.5 py-1 rounded-lg border border-amber-200 text-[11px] tracking-wide inline-flex items-center space-x-1">
-                        <Clock className="w-3 h-3 text-amber-600" />
-                        <span>Pending Verification</span>
+                      <span className="font-bold text-amber-700 text-[11px]">
+                        Pending Approval
                       </span>
                     </td>
                     <td className="p-3 text-right">
                       <button
                         type="button"
                         onClick={() => handleApprovePending(p)}
-                        disabled={approvingId === p.id}
-                        className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-xl font-bold text-[11px] transition shadow-2xs cursor-pointer disabled:opacity-50"
+                        disabled={approvingId === p.id || approvingAll}
+                        className="min-h-[36px] px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-[11px] transition cursor-pointer whitespace-nowrap disabled:opacity-50"
                       >
-                        {approvingId === p.id ? 'Activating...' : 'Approve & Activate Student'}
+                        {approvingId === p.id ? 'Approving...' : 'Approve'}
                       </button>
                     </td>
                   </tr>
@@ -767,72 +928,67 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
       {/* Admit Card & Hall Ticket Release Control Center */}
       <div
         ref={admitCardSectionRef}
-        className={`bg-white p-4 sm:p-5 rounded-2xl sm:rounded-3xl border shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4 transition-all duration-300 ${
-          highlightAdmitCard ? 'border-indigo-500 ring-4 ring-indigo-100' : 'border-indigo-200'
+        className={`bg-white p-4 sm:p-5 rounded-2xl border shadow-2xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4 transition-all duration-300 ${
+          highlightAdmitCard ? 'border-blue-500 ring-4 ring-blue-100' : 'border-slate-200'
         }`}
       >
-        <div className="flex items-start space-x-3.5 max-w-xl">
-          <div className="w-11 h-11 rounded-2xl bg-indigo-50 text-indigo-700 border border-indigo-200 flex items-center justify-center shrink-0 mt-0.5">
-            <Ticket className="w-5 h-5" />
+        <div className="flex items-start space-x-3.5 max-w-2xl">
+          <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-700 border border-blue-200 flex items-center justify-center shrink-0 mt-0.5">
+            <Ticket className="w-4 h-4" />
           </div>
           <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-extrabold text-sm sm:text-base text-slate-900">
-                Candidate Admit Card & Gate Pass Access:
-              </span>
-              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-indigo-100 text-indigo-900 border border-indigo-200">
-                Customized Control
-              </span>
-            </div>
-            <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-              Control which students can view and download their Admit Card. You can release or withhold access individually in the table below, select multiple candidates, or toggle all candidates at once.
+            <h2 className="font-display font-bold text-sm sm:text-base text-slate-900">
+              Candidate Admit Card &amp; Gate Pass Access
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+              Release or withhold Hall Ticket access individually, for selected batches, or for all candidates at once.
             </p>
-            <div className="flex flex-wrap items-center gap-3 mt-2.5 pt-2 border-t border-slate-100 text-xs font-semibold">
-              <span className="text-slate-500">
-                Total Candidates: <strong className="text-slate-900 font-mono">{admitCardSummary?.total_students ?? students.length}</strong>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2 text-xs font-semibold text-slate-600 tabular-nums">
+              <span>
+                Total: <strong className="text-slate-900 font-mono">{admitCardSummary?.total_students ?? students.length}</strong>
               </span>
-              <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-lg border border-emerald-200 flex items-center space-x-1">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                <span>Admit Cards Released: <strong>{admitCardSummary?.released_count ?? students.filter(s => s.admit_card_enabled !== 0).length}</strong></span>
+              <span className="text-slate-300">·</span>
+              <span className="text-emerald-700">
+                Released: <strong className="font-mono">{admitCardSummary?.released_count ?? students.filter(s => s.admit_card_enabled !== 0).length}</strong>
               </span>
-              <span className="text-amber-800 bg-amber-50 px-2 py-0.5 rounded-lg border border-amber-200 flex items-center space-x-1">
-                <span className="w-2 h-2 rounded-full bg-amber-500" />
-                <span>Admit Cards Withheld: <strong>{admitCardSummary?.withheld_count ?? students.filter(s => s.admit_card_enabled === 0).length}</strong></span>
+              <span className="text-slate-300">·</span>
+              <span className="text-amber-700">
+                Withheld: <strong className="font-mono">{admitCardSummary?.withheld_count ?? students.filter(s => s.admit_card_enabled === 0).length}</strong>
               </span>
             </div>
           </div>
         </div>
 
         {/* 1-Click Master Control Buttons */}
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0 w-full md:w-auto">
+        <div className="grid grid-cols-2 sm:flex flex-wrap items-center gap-2.5 shrink-0 w-full md:w-auto">
           <button
             type="button"
             onClick={() => handleAllStudentsAdmitCard(true)}
             disabled={isTogglingAllAdmitCard}
-            className="flex-1 sm:flex-initial min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white text-xs font-bold transition flex items-center justify-center space-x-1.5 shadow-xs cursor-pointer disabled:opacity-50"
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition flex items-center justify-center space-x-1.5 shadow-xs cursor-pointer whitespace-nowrap disabled:opacity-50"
             title="Release Admit Card for all registered candidates in one click"
           >
             {isTogglingAllAdmitCard ? (
               <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
             ) : (
-              <CheckCircle className="w-4 h-4" />
+              <CheckCircle className="w-4 h-4 shrink-0" />
             )}
-            <span>{isTogglingAllAdmitCard ? 'Updating All...' : 'Release for All Candidates'}</span>
+            <span>{isTogglingAllAdmitCard ? 'Updating...' : 'Release All'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => handleAllStudentsAdmitCard(false)}
             disabled={isTogglingAllAdmitCard}
-            className="flex-1 sm:flex-initial min-h-[42px] px-4 py-2 rounded-xl bg-slate-100 hover:bg-rose-50 hover:text-rose-700 active:bg-rose-100 text-slate-700 border border-slate-300 text-xs font-bold transition flex items-center justify-center space-x-1.5 cursor-pointer disabled:opacity-50"
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-white hover:bg-rose-50 hover:text-rose-700 text-slate-700 border border-slate-300 text-xs font-bold transition flex items-center justify-center space-x-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
             title="Withhold Admit Card for all students"
           >
             {isTogglingAllAdmitCard ? (
               <div className="w-4 h-4 border-2 border-slate-600 border-t-transparent rounded-full animate-spin"></div>
             ) : (
-              <XCircle className="w-4 h-4 text-rose-600" />
+              <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
             )}
-            <span>{isTogglingAllAdmitCard ? 'Updating All...' : 'Withhold for All Candidates'}</span>
+            <span>{isTogglingAllAdmitCard ? 'Updating...' : 'Withhold All'}</span>
           </button>
         </div>
       </div>
@@ -841,56 +997,53 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
       <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs flex flex-wrap items-center justify-between gap-3 sm:gap-4">
         <form onSubmit={handleSearch} className="flex items-center space-x-2 w-full sm:w-auto flex-1 min-w-0 max-w-md">
           <div className="relative flex-1 min-w-0">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3.5 sm:top-3" />
             <input
               type="text"
-              placeholder="Search by student name, roll number, or email..."
+              placeholder="Search student name, roll no, or email..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="w-full pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-hidden"
+              className="w-full min-h-[44px] pl-9 pr-3 py-2 text-sm sm:text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-hidden"
             />
           </div>
           <button
             type="submit"
-            className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-xl transition cursor-pointer shrink-0"
+            className="min-h-[44px] px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-xl transition cursor-pointer shrink-0"
           >
             Search
           </button>
         </form>
 
-        <div className="w-full sm:w-auto flex flex-wrap items-center gap-2.5 sm:gap-3 text-xs">
-          <div className="flex items-center space-x-1.5 min-w-0">
-            <span className="text-slate-500 font-semibold shrink-0">Status:</span>
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="min-w-0 max-w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-medium focus:ring-2 focus:ring-indigo-500 outline-hidden bg-white"
-            >
-              <option value="all">All Students</option>
-              <option value="active">Active Only</option>
-              <option value="inactive">Inactive Only</option>
-            </select>
-          </div>
+        <div className="w-full sm:w-auto grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 sm:gap-3 text-xs">
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            aria-label="Filter students by status"
+            className="min-h-[44px] min-w-0 max-w-full px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-medium focus:ring-2 focus:ring-indigo-500 outline-hidden bg-white"
+          >
+            <option value="all">All Students</option>
+            <option value="active">Active Only</option>
+            <option value="inactive">Inactive Only</option>
+          </select>
 
-          <div className="flex items-center space-x-1.5 min-w-0">
-            <span className="text-slate-500 font-semibold shrink-0">Admit Card:</span>
-            <select
-              value={admitCardFilter}
-              onChange={(e: any) => setAdmitCardFilter(e.target.value)}
-              className="min-w-0 max-w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-medium focus:ring-2 focus:ring-indigo-500 outline-hidden bg-white"
-            >
-              <option value="all">All Admit Cards</option>
-              <option value="released">Admit Card Released Only</option>
-              <option value="withheld">Admit Card Withheld Only</option>
-            </select>
-          </div>
+          <select
+            value={admitCardFilter}
+            onChange={(e: any) => setAdmitCardFilter(e.target.value)}
+            aria-label="Filter students by admit card status"
+            className="min-h-[44px] min-w-0 max-w-full px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-medium focus:ring-2 focus:ring-indigo-500 outline-hidden bg-white"
+          >
+            <option value="all">All Admit Cards</option>
+            <option value="released">Released Only</option>
+            <option value="withheld">Withheld Only</option>
+          </select>
 
           <button
             onClick={loadStudents}
-            className="p-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 text-slate-600 cursor-pointer shrink-0"
+            className="col-span-2 sm:col-span-1 min-h-[44px] min-w-[44px] px-3 flex items-center justify-center space-x-1.5 border border-slate-200 rounded-xl hover:bg-slate-50 text-slate-600 cursor-pointer shrink-0"
             title="Refresh"
           >
             <RotateCcw className="w-4 h-4" />
+            <span className="sm:hidden font-bold text-xs">Refresh List</span>
           </button>
         </div>
       </div>
@@ -900,16 +1053,16 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
         <div className="bg-indigo-50 border-2 border-indigo-300 p-3.5 sm:p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-md animate-in slide-in-from-top-2 duration-200">
           <div className="flex items-center space-x-2 text-indigo-950 font-bold text-xs sm:text-sm">
             <CheckSquare className="w-5 h-5 text-indigo-600" />
-            <span>{selectedStudentIds.length} Candidate(s) Selected</span>
+            <span className="tabular-nums">{selectedStudentIds.length} Candidate(s) Selected</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-            <div className="w-full sm:w-auto flex items-center space-x-1.5 bg-white px-3 py-1.5 rounded-xl border border-indigo-200 text-xs min-w-0">
+            <div className="w-full sm:w-auto flex items-center space-x-1.5 bg-white px-3 py-1.5 rounded-xl border border-indigo-200 text-xs min-w-0 min-h-[44px]">
               <span className="font-semibold text-slate-600 shrink-0">Assign Test:</span>
               <select
                 value={batchExamId}
                 onChange={(e) => setBatchExamId(e.target.value)}
-                className="min-w-0 max-w-full flex-1 font-bold text-indigo-900 bg-transparent outline-hidden cursor-pointer"
+                className="min-w-0 max-w-full flex-1 font-bold text-indigo-900 bg-transparent outline-hidden cursor-pointer text-sm sm:text-xs"
               >
                 <option value="all">Open Access (All Exams Visible)</option>
                 {exams.map((ex) => (
@@ -920,14 +1073,14 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
               </select>
             </div>
 
-            <div className="flex items-center space-x-1.5 bg-white px-3 py-1.5 rounded-xl border border-indigo-200 text-xs">
-              <span className="font-semibold text-slate-600">Desk Prefix:</span>
+            <div className="flex items-center space-x-1.5 bg-white px-3 py-1.5 rounded-xl border border-indigo-200 text-xs min-h-[44px]">
+              <span className="font-semibold text-slate-600">Desk:</span>
               <input
                 type="text"
                 value={batchSeatPrefix}
                 onChange={(e) => setBatchSeatPrefix(e.target.value)}
                 placeholder="Desk-"
-                className="w-16 font-mono font-bold text-slate-800 outline-hidden"
+                className="w-16 font-mono font-bold text-slate-800 outline-hidden text-sm sm:text-xs"
               />
             </div>
 
@@ -935,7 +1088,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
               type="button"
               onClick={handleBatchAssignExams}
               disabled={isSavingAssignment}
-              className="min-h-[38px] px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50"
+              className="min-h-[42px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50"
             >
               {isSavingAssignment ? 'Allocating...' : `Lock Test (${selectedStudentIds.length})`}
             </button>
@@ -945,7 +1098,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                 type="button"
                 onClick={() => handleBatchToggleAdmitCard(true)}
                 disabled={batchAdmitCardLoading}
-                className="min-h-[38px] px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer flex items-center space-x-1 disabled:opacity-50"
+                className="min-h-[42px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer flex items-center space-x-1 disabled:opacity-50"
                 title="Release Admit Card for selected candidates"
               >
                 <Ticket className="w-3.5 h-3.5" />
@@ -956,7 +1109,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                 type="button"
                 onClick={() => handleBatchToggleAdmitCard(false)}
                 disabled={batchAdmitCardLoading}
-                className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-rose-50 hover:text-rose-700 text-slate-700 text-xs font-bold rounded-xl border border-slate-300 transition cursor-pointer flex items-center space-x-1 disabled:opacity-50"
+                className="min-h-[42px] px-3 py-2 bg-white hover:bg-rose-50 hover:text-rose-700 text-slate-700 text-xs font-bold rounded-xl border border-slate-300 transition cursor-pointer flex items-center space-x-1 disabled:opacity-50"
                 title="Withhold / Hide Admit Card for selected candidates"
               >
                 <XCircle className="w-3.5 h-3.5 text-rose-600" />
@@ -967,7 +1120,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
             <button
               type="button"
               onClick={() => setSelectedStudentIds([])}
-              className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-600 text-xs font-semibold rounded-xl border border-slate-300 transition cursor-pointer"
+              className="min-h-[42px] px-3 py-2 bg-white hover:bg-slate-100 text-slate-600 text-xs font-semibold rounded-xl border border-slate-300 transition cursor-pointer"
             >
               Clear
             </button>
@@ -975,9 +1128,210 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
         </div>
       )}
 
-      {/* Student List Table */}
+      {/* Student List Cards (Mobile) & Table (Desktop) */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
-        <div className="overflow-x-auto">
+        <div className="md:hidden">
+          <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+            <label className="flex items-center space-x-2.5 cursor-pointer font-bold text-slate-700 min-h-[36px]">
+              <input
+                type="checkbox"
+                checked={students.length > 0 && selectedStudentIds.length === students.length}
+                onChange={handleToggleSelectAll}
+                className="w-5 h-5 rounded text-indigo-600 cursor-pointer"
+              />
+              <span>Select All Candidates ({students.length})</span>
+            </label>
+            {selectedStudentIds.length > 0 && (
+              <span className="text-[11px] font-bold text-indigo-700 tabular-nums">
+                {selectedStudentIds.length} selected
+              </span>
+            )}
+          </div>
+
+          {loading ? (
+            <div className="px-4 py-12 text-center text-slate-400 text-xs">Loading students...</div>
+          ) : students.length === 0 ? (
+            <div className="px-4 py-12 text-center text-slate-400 text-xs">
+              No students found matching your criteria.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {students.map((st) => {
+                const isSelected = selectedStudentIds.includes(st.id);
+                const isCustomExam = Boolean(st.assigned_exam_id);
+                const admitEnabled = st.admit_card_enabled !== 0;
+
+                return (
+                  <div
+                    key={st.id}
+                    className={`p-4 space-y-3 transition ${isSelected ? 'bg-blue-50/40' : 'bg-white'}`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start space-x-3 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => handleToggleSelectStudent(st.id)}
+                          aria-label={`Select ${st.name}`}
+                          className="w-5 h-5 mt-0.5 rounded text-blue-600 cursor-pointer shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 text-sm leading-tight truncate">{st.name}</div>
+                          {st.target_exam && (
+                            <div className="text-[11px] font-semibold text-blue-700 mt-0.5 truncate">
+                              Target: {st.target_exam}
+                            </div>
+                          )}
+                          <div className="text-[11px] text-slate-500 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="font-mono font-bold text-slate-800">{st.roll_number}</span>
+                            {st.seat_number && (
+                              <>
+                                <span className="text-slate-300">·</span>
+                                <span className="font-mono font-semibold text-blue-700">{st.seat_number}</span>
+                              </>
+                            )}
+                            <span className="text-slate-300">·</span>
+                            <span className="tabular-nums font-semibold text-slate-700">
+                              {st.total_attempts || 0} Tests ({st.avg_percentage ? `${st.avg_percentage}%` : '—'})
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <span
+                        className={`text-[11px] font-bold uppercase tracking-wider shrink-0 ${
+                          st.status === 'active' ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        {st.status}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 pl-8">
+                      <span className="inline-flex items-center space-x-1 min-w-0">
+                        <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span className="truncate">{st.email}</span>
+                      </span>
+                      {st.mobile && (
+                        <span className="inline-flex items-center space-x-1 font-mono">
+                          <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span>{st.mobile}</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenAssignExam(st)}
+                        className={`w-full min-h-[44px] px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between cursor-pointer ${
+                          isCustomExam
+                            ? 'bg-blue-50/70 text-blue-900 border-blue-200'
+                            : 'bg-slate-50 text-slate-700 border-slate-200'
+                        }`}
+                      >
+                        <span className="flex items-center space-x-2 min-w-0">
+                          {isCustomExam ? (
+                            <Lock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          ) : (
+                            <Globe className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {isCustomExam
+                              ? st.assigned_exam_name || 'Assigned Test'
+                              : accessMode === 'strict_assigned'
+                              ? 'No Exam Assigned'
+                              : 'Open Access (All Exams)'}
+                          </span>
+                        </span>
+                        <span className="text-[11px] font-semibold text-blue-600 shrink-0 ml-2">Assign</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleStudentAdmitCard(st)}
+                        disabled={togglingStudentAdmitCardId === st.id}
+                        className={`min-h-[44px] px-2.5 py-2 rounded-xl text-xs font-bold transition flex items-center justify-center space-x-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50 border ${
+                          admitEnabled
+                            ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                            : 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-200'
+                        }`}
+                      >
+                        {admitEnabled ? (
+                          <>
+                            <CheckCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span>Admit Released</span>
+                          </>
+                        ) : (
+                          <>
+                            <Lock className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                            <span>Admit Withheld</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handlePreviewAdmitCard(st)}
+                        className="min-h-[44px] px-2.5 py-2 rounded-xl text-xs font-bold bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 transition flex items-center justify-center space-x-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Printer className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <span>Admit Slip</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-5 gap-1.5 pt-1 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenAssignExam(st)}
+                        className="min-h-[44px] rounded-xl bg-slate-50 hover:bg-blue-50 text-blue-600 flex items-center justify-center cursor-pointer"
+                        title="Assign Single Exam"
+                      >
+                        <Lock className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleViewPerformance(st)}
+                        className="min-h-[44px] rounded-xl bg-slate-50 hover:bg-blue-50 text-slate-600 flex items-center justify-center cursor-pointer"
+                        title="Performance"
+                      >
+                        <BarChart2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenResetPassword(st)}
+                        className="min-h-[44px] rounded-xl bg-slate-50 hover:bg-amber-50 text-amber-600 flex items-center justify-center cursor-pointer"
+                        title="Reset Password"
+                      >
+                        <KeyRound className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenEdit(st)}
+                        className="min-h-[44px] rounded-xl bg-slate-50 hover:bg-blue-50 text-blue-600 flex items-center justify-center cursor-pointer"
+                        title="Edit Student"
+                      >
+                        <Edit2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(st)}
+                        className="min-h-[44px] rounded-xl bg-slate-50 hover:bg-rose-50 text-rose-600 flex items-center justify-center cursor-pointer"
+                        title="Delete Student"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full min-w-[920px] text-left text-xs text-slate-700">
             <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
               <tr>
@@ -1052,6 +1406,11 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                       </td>
                       <td className="px-5 py-4">
                         <div className="font-bold text-slate-900">{st.name}</div>
+                        {st.target_exam && (
+                          <div className="text-[11px] font-semibold text-blue-700 mt-0.5">
+                            Target: {st.target_exam}
+                          </div>
+                        )}
                         <div className="text-[11px] text-slate-400">
                           Joined {st.created_at && !Number.isNaN(new Date(st.created_at).getTime()) ? new Date(st.created_at).toLocaleDateString() : 'N/A'}
                         </div>
@@ -1113,13 +1472,13 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                         <div className="space-y-1.5 min-w-[155px]">
                           <div className="flex items-center space-x-1.5">
                             {st.admit_card_enabled !== 0 ? (
-                              <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 border border-emerald-300 shadow-2xs">
-                                <CheckCircle className="w-3 h-3 text-emerald-600" />
+                              <span className="inline-flex items-center space-x-1 text-[11px] font-bold text-emerald-700">
+                                <CheckCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                                 <span>Released</span>
                               </span>
                             ) : (
-                              <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-rose-100 text-rose-800 border border-rose-300 shadow-2xs">
-                                <XCircle className="w-3 h-3 text-rose-600" />
+                              <span className="inline-flex items-center space-x-1 text-[11px] font-bold text-rose-700">
+                                <XCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
                                 <span>Withheld</span>
                               </span>
                             )}
@@ -1130,7 +1489,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                               type="button"
                               onClick={() => handleToggleStudentAdmitCard(st)}
                               disabled={togglingStudentAdmitCardId === st.id}
-                              className={`px-2 py-1 rounded-lg text-[10px] font-bold transition flex items-center space-x-1 cursor-pointer disabled:opacity-50 active:scale-95 ${
+                              className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-bold transition flex items-center space-x-1 cursor-pointer whitespace-nowrap disabled:opacity-50 ${
                                 st.admit_card_enabled !== 0
                                   ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200'
                                   : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200'
@@ -1145,12 +1504,12 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                                 <span>Updating...</span>
                               ) : st.admit_card_enabled !== 0 ? (
                                 <>
-                                  <Lock className="w-3 h-3 text-rose-600" />
+                                  <Lock className="w-3 h-3 text-rose-600 shrink-0" />
                                   <span>Withhold</span>
                                 </>
                               ) : (
                                 <>
-                                  <Ticket className="w-3 h-3 text-emerald-600" />
+                                  <Ticket className="w-3 h-3 text-emerald-600 shrink-0" />
                                   <span>Release</span>
                                 </>
                               )}
@@ -1159,11 +1518,11 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                             <button
                               type="button"
                               onClick={() => handlePreviewAdmitCard(st)}
-                              className="px-2 py-1 rounded-lg text-[10px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition flex items-center space-x-1 cursor-pointer"
+                              className="min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-bold bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 transition flex items-center space-x-1 cursor-pointer whitespace-nowrap"
                               title="Preview Candidate Admit Card / Gate Slip"
                             >
-                              <Printer className="w-3 h-3 text-indigo-600" />
-                              <span>Preview Slip</span>
+                              <Printer className="w-3 h-3 text-blue-600 shrink-0" />
+                              <span>Slip</span>
                             </button>
                           </div>
                         </div>
@@ -1175,7 +1534,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                           <span className="truncate max-w-[160px]">{st.email}</span>
                         </div>
                         {st.mobile && (
-                          <div className="flex items-center space-x-1.5 text-slate-500">
+                          <div className="flex items-center space-x-1.5 text-slate-500 font-mono">
                             <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                             <span>{st.mobile}</span>
                           </div>
@@ -1183,10 +1542,10 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                       </td>
                       <td className="px-4 py-4">
                         <span
-                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                          className={`text-[11px] font-bold uppercase tracking-wider ${
                             st.status === 'active'
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-rose-100 text-rose-800'
+                              ? 'text-emerald-700'
+                              : 'text-rose-700'
                           }`}
                         >
                           {st.status}
@@ -1250,11 +1609,11 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
 
       {/* 1. ADD STUDENT MODAL */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-2xl p-4 sm:p-6 max-h-[92vh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-2xl p-4 sm:p-6 pb-safe max-h-[92dvh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-100">
               <h3 className="font-bold text-base text-slate-900">Add New Student</h3>
-              <button onClick={() => setShowAddModal(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button onClick={() => setShowAddModal(false)} className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-xl cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -1274,7 +1633,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="e.g. Ananya Sen"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
                 />
               </div>
 
@@ -1286,11 +1645,11 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="ananya@example.com"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
                 />
               </div>
 
-              <div className="grid grid-cols-1 xs:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Mobile</label>
                   <input
@@ -1298,7 +1657,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                     value={mobile}
                     onChange={(e) => setMobile(e.target.value)}
                     placeholder="+91 98..."
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                    className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-blue-500 outline-hidden"
                   />
                 </div>
                 <div>
@@ -1308,12 +1667,12 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                     required
                     value={rollNumber}
                     onChange={(e) => setRollNumber(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                    className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-mono focus:ring-2 focus:ring-blue-500 outline-hidden"
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 xs:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Password *</label>
                   <input
@@ -1321,7 +1680,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                    className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
                   />
                 </div>
                 <div>
@@ -1329,7 +1688,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                   <select
                     value={status}
                     onChange={(e: any) => setStatus(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden bg-white"
+                    className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden bg-white"
                   >
                     <option value="active">Active</option>
                     <option value="inactive">Inactive</option>
@@ -1337,18 +1696,18 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                 </div>
               </div>
 
-              <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-end space-x-2">
+              <div className="mt-5 pt-3 border-t border-slate-100 grid grid-cols-2 sm:flex items-center justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setShowAddModal(false)}
-                  className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={saving}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg transition disabled:opacity-50 cursor-pointer"
+                  className="min-h-[44px] px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition disabled:opacity-50 cursor-pointer"
                 >
                   {saving ? 'Saving...' : 'Save Student'}
                 </button>
@@ -1360,11 +1719,11 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
 
       {/* 2. EDIT STUDENT MODAL */}
       {showEditModal && selectedStudent && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-2xl p-4 sm:p-6 max-h-[92vh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-2xl p-4 sm:p-6 pb-safe max-h-[92dvh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-100">
               <h3 className="font-bold text-base text-slate-900">Edit Student Details</h3>
-              <button onClick={() => setShowEditModal(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button onClick={() => setShowEditModal(false)} className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-xl cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -1383,7 +1742,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
                 />
               </div>
 
@@ -1394,18 +1753,18 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
                 />
               </div>
 
-              <div className="grid grid-cols-1 xs:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Mobile</label>
                   <input
                     type="tel"
                     value={mobile}
                     onChange={(e) => setMobile(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                    className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-blue-500 outline-hidden"
                   />
                 </div>
                 <div>
@@ -1415,7 +1774,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                     required
                     value={rollNumber}
                     onChange={(e) => setRollNumber(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                    className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-mono focus:ring-2 focus:ring-blue-500 outline-hidden"
                   />
                 </div>
               </div>
@@ -1425,25 +1784,25 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                 <select
                   value={status}
                   onChange={(e: any) => setStatus(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden bg-white"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden bg-white"
                 >
                   <option value="active">Active</option>
                   <option value="inactive">Inactive / Deactivated</option>
                 </select>
               </div>
 
-              <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-end space-x-2">
+              <div className="mt-5 pt-3 border-t border-slate-100 grid grid-cols-2 sm:flex items-center justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setShowEditModal(false)}
-                  className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={saving}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg transition disabled:opacity-50 cursor-pointer"
+                  className="min-h-[44px] px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition disabled:opacity-50 cursor-pointer"
                 >
                   {saving ? 'Updating...' : 'Update Details'}
                 </button>
@@ -1455,11 +1814,11 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
 
       {/* 3. RESET PASSWORD MODAL */}
       {showPasswordModal && selectedStudent && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full border border-slate-200 shadow-2xl p-4 sm:p-6">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full border border-slate-200 shadow-2xl p-4 sm:p-6 pb-safe">
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-100">
               <h3 className="font-bold text-base text-slate-900">Reset Student Password</h3>
-              <button onClick={() => setShowPasswordModal(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button onClick={() => setShowPasswordModal(false)} className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-xl cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -1483,22 +1842,22 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   placeholder="e.g. pass123"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
                 />
               </div>
 
-              <div className="flex items-center justify-end space-x-2 pt-2">
+              <div className="grid grid-cols-2 sm:flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowPasswordModal(false)}
-                  className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={saving || !newPassword}
-                  className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-lg transition disabled:opacity-50 cursor-pointer"
+                  className="min-h-[44px] px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl transition disabled:opacity-50 cursor-pointer"
                 >
                   {saving ? 'Resetting...' : 'Confirm Reset'}
                 </button>
@@ -1510,8 +1869,8 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
 
       {/* 4. PERFORMANCE ANALYTICS MODAL */}
       {showPerformanceModal && selectedStudent && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-2xl max-w-2xl w-full border border-slate-200 shadow-2xl p-4 sm:p-6 max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-2xl w-full border border-slate-200 shadow-2xl p-4 sm:p-6 pb-safe max-h-[92dvh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-100">
               <div>
                 <h3 className="font-bold text-base text-slate-900">Student Performance Record</h3>
@@ -1519,7 +1878,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                   {selectedStudent.name} • Roll: {selectedStudent.roll_number}
                 </span>
               </div>
-              <button onClick={() => setShowPerformanceModal(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button onClick={() => setShowPerformanceModal(false)} className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-xl cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -1532,34 +1891,34 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
             ) : studentPerformance ? (
               <div className="space-y-5">
                 {/* 4 Quick Stat Cards */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
-                  <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center tabular-nums">
+                  <div className="bg-white p-3 rounded-xl border border-slate-200">
                     <span className="text-[10px] uppercase font-bold text-slate-500 block">Exams Taken</span>
-                    <strong className="text-lg text-slate-900 block mt-0.5">
+                    <strong className="font-display text-xl text-slate-900 block mt-0.5">
                       {studentPerformance.stats?.totalAttempts ?? 0}
                     </strong>
                   </div>
-                  <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  <div className="bg-white p-3 rounded-xl border border-slate-200">
                     <span className="text-[10px] uppercase font-bold text-slate-500 block">Avg Score</span>
-                    <strong className="text-lg text-indigo-600 block mt-0.5">
+                    <strong className="font-display text-xl text-blue-600 block mt-0.5">
                       {studentPerformance.stats?.avgScore ?? 0}
                     </strong>
                   </div>
-                  <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  <div className="bg-white p-3 rounded-xl border border-slate-200">
                     <span className="text-[10px] uppercase font-bold text-slate-500 block">Highest Score</span>
-                    <strong className="text-lg text-emerald-600 block mt-0.5">
+                    <strong className="font-display text-xl text-emerald-600 block mt-0.5">
                       {studentPerformance.stats?.highestScore ?? 0}
                     </strong>
                   </div>
-                  <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  <div className="bg-white p-3 rounded-xl border border-slate-200">
                     <span className="text-[10px] uppercase font-bold text-slate-500 block">Avg %</span>
-                    <strong className="text-lg text-purple-600 block mt-0.5">
+                    <strong className="font-display text-xl text-slate-900 block mt-0.5">
                       {studentPerformance.stats?.avgPercentage ?? 0}%
                     </strong>
                   </div>
                 </div>
 
-                {/* History table */}
+                {/* History table / cards */}
                 <div>
                   <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-2">
                     Exam Attempt History
@@ -1569,33 +1928,61 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                       No completed exam attempts on record for this student.
                     </div>
                   ) : (
-                    <div className="border border-slate-200 rounded-xl overflow-x-auto">
-                      <table className="w-full min-w-[460px] text-left text-xs">
-                        <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase font-bold text-slate-500">
-                          <tr>
-                            <th className="p-3">Exam Name</th>
-                            <th className="p-3">Score</th>
-                            <th className="p-3">Percentage</th>
-                            <th className="p-3">Accuracy</th>
-                            <th className="p-3">Date</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {studentPerformance.results.map((r) => (
-                            <tr key={r.id}>
-                              <td className="p-3 font-semibold text-slate-900">{r.exam_name}</td>
-                              <td className="p-3 font-bold text-slate-800">
-                                {r.final_score} / {r.total_marks || r.total_questions}
-                              </td>
-                              <td className="p-3 font-bold text-emerald-600">{r.percentage}%</td>
-                              <td className="p-3 text-slate-600">{r.accuracy}%</td>
-                              <td className="p-3 text-slate-400">
+                    <div className="border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="md:hidden divide-y divide-slate-100">
+                        {studentPerformance.results.map((r) => (
+                          <div key={r.id} className="p-3 space-y-1.5 text-xs bg-white">
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="font-bold text-slate-900">{r.exam_name}</span>
+                              <span className="text-[10px] text-slate-400 shrink-0">
                                 {r.created_at && !Number.isNaN(new Date(r.created_at).getTime()) ? new Date(r.created_at).toLocaleDateString() : 'N/A'}
-                              </td>
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 rounded-lg p-2 tabular-nums">
+                              <div>
+                                <div className="text-[10px] text-slate-500">Score</div>
+                                <div className="font-bold text-slate-900">{r.final_score}/{r.total_marks || r.total_questions}</div>
+                              </div>
+                              <div>
+                                <div className="text-[10px] text-slate-500">Percent</div>
+                                <div className="font-bold text-emerald-600">{r.percentage}%</div>
+                              </div>
+                              <div>
+                                <div className="text-[10px] text-slate-500">Accuracy</div>
+                                <div className="font-bold text-slate-700">{r.accuracy}%</div>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="hidden md:block overflow-x-auto">
+                        <table className="w-full min-w-[460px] text-left text-xs">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase font-bold text-slate-500">
+                            <tr>
+                              <th className="p-3">Exam Name</th>
+                              <th className="p-3">Score</th>
+                              <th className="p-3">Percentage</th>
+                              <th className="p-3">Accuracy</th>
+                              <th className="p-3">Date</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {studentPerformance.results.map((r) => (
+                              <tr key={r.id}>
+                                <td className="p-3 font-semibold text-slate-900">{r.exam_name}</td>
+                                <td className="p-3 font-bold text-slate-800 tabular-nums">
+                                  {r.final_score} / {r.total_marks || r.total_questions}
+                                </td>
+                                <td className="p-3 font-bold text-emerald-600 tabular-nums">{r.percentage}%</td>
+                                <td className="p-3 text-slate-600 tabular-nums">{r.accuracy}%</td>
+                                <td className="p-3 text-slate-400">
+                                  {r.created_at && !Number.isNaN(new Date(r.created_at).getTime()) ? new Date(r.created_at).toLocaleDateString() : 'N/A'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1609,8 +1996,8 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
 
       {/* 5. INDIVIDUAL CANDIDATE EXAM & SEAT ALLOCATION MODAL */}
       {showAssignExamModal && assignModalStudent && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3.5 sm:p-4 animate-in fade-in duration-200">
-          <div className="bg-white rounded-3xl max-w-xl w-full border border-slate-200 shadow-2xl p-5 sm:p-7 max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-2xl sm:rounded-3xl max-w-xl w-full border border-slate-200 shadow-2xl p-4 sm:p-7 pb-safe max-h-[92dvh] overflow-y-auto">
             <div className="flex items-start justify-between pb-4 mb-4 border-b border-slate-100">
               <div className="flex items-center space-x-3">
                 <div className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center shrink-0">
@@ -1628,7 +2015,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
               <button
                 type="button"
                 onClick={() => setShowAssignExamModal(false)}
-                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-xl hover:bg-slate-100 transition cursor-pointer"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-xl hover:bg-slate-100 transition cursor-pointer shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1641,16 +2028,16 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
               </div>
             )}
 
-            <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-2xl mb-4 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl mb-4 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="min-w-0">
                 <span className="font-bold text-slate-900 text-sm block truncate">
                   {assignModalStudent.name}
                 </span>
                 <span className="text-slate-500 font-mono text-[11px] break-all block">
-                  Roll: <strong className="text-slate-800">{assignModalStudent.roll_number}</strong> • {assignModalStudent.email}
+                  Roll: <strong className="text-slate-800">{assignModalStudent.roll_number}</strong> · {assignModalStudent.email}
                 </span>
               </div>
-              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-blue-100 text-blue-800 border border-blue-200 shrink-0">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700 shrink-0">
                 Candidate Terminal
               </span>
             </div>
@@ -1665,7 +2052,7 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                   value={assignModalSeat}
                   onChange={(e) => setAssignModalSeat(e.target.value)}
                   placeholder="e.g. Desk 01, Seat A-12, Lab-1"
-                  className="w-full px-3.5 py-2.5 bg-slate-50 focus:bg-white border border-slate-300 rounded-xl text-xs font-semibold focus:ring-2 focus:ring-indigo-500 outline-hidden font-mono"
+                  className="w-full min-h-[44px] px-3.5 py-2.5 bg-slate-50 focus:bg-white border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-indigo-500 outline-hidden font-mono"
                 />
                 <p className="text-[11px] text-slate-400 mt-1">
                   Shown on student dashboard and gate verification slip.
@@ -1771,14 +2158,14 @@ export const StudentManagement: React.FC<StudentManagementProps> = ({ initialAdm
                 <button
                   type="button"
                   onClick={() => setShowAssignExamModal(false)}
-                  className="min-h-[44px] px-4 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 border border-slate-300 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isSavingAssignment}
-                  className="min-h-[44px] px-6 py-2 bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] px-6 py-2 bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer whitespace-nowrap disabled:opacity-50"
                 >
                   {isSavingAssignment ? 'Saving Allocation...' : 'Save & Lock Exam'}
                 </button>

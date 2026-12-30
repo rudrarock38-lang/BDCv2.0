@@ -66,6 +66,14 @@ export const AdminResults: React.FC = () => {
 
   useEffect(() => {
     loadExams();
+    const handleCloudHydrated = () => {
+      void loadExams();
+      void loadResults();
+    };
+    window.addEventListener('pariksha:cloud-hydrated', handleCloudHydrated);
+    return () => {
+      window.removeEventListener('pariksha:cloud-hydrated', handleCloudHydrated);
+    };
   }, []);
 
   useEffect(() => {
@@ -423,179 +431,329 @@ Begusarai Digital Center`;
 
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl sm:text-3xl font-black text-slate-900 tracking-tight">
-              Student Exam Scores & Result Control
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-indigo-100 text-indigo-800 border border-indigo-200">
-              Admin Controller
-            </span>
+          <div className="text-[11px] font-mono font-bold uppercase tracking-wider text-blue-700">
+            Examiner Scorecard Control
           </div>
+          <h1 className="text-2xl sm:text-[28px] font-display font-extrabold text-slate-900 tracking-tight mt-0.5">
+            Student Exam Scores & Result Control
+          </h1>
           <p className="text-xs text-slate-500 mt-1">
             Review student exam submissions, audit answer sheets, and control when scores are revealed or hidden from candidates.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-2 w-full sm:w-auto">
           <button
             type="button"
             onClick={handleExportCSV}
             disabled={results.length === 0}
-            className="px-3.5 py-2.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-xl shadow-2xs flex items-center space-x-1.5 transition disabled:opacity-40 cursor-pointer"
+            className="min-h-[44px] flex-1 sm:flex-initial justify-center px-3.5 py-2.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-xl shadow-2xs flex items-center space-x-1.5 transition disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
             title="Download CSV spreadsheet of all scores"
           >
-            <Download className="w-4 h-4 text-emerald-600" />
+            <Download className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>Export CSV</span>
           </button>
 
           <button
             type="button"
             onClick={loadResults}
-            className="p-2.5 border border-slate-200 rounded-xl hover:bg-slate-50 text-slate-600 transition cursor-pointer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center p-2.5 border border-slate-200 bg-white rounded-xl hover:bg-slate-50 text-slate-600 transition cursor-pointer shrink-0"
             title="Reload latest records"
+            aria-label="Reload latest records"
           >
             <RotateCcw className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 xs:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">Total Evaluated</span>
-            <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 tabular-nums items-stretch">
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Total Evaluated</span>
+            <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
               <FileText className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-2 flex items-baseline space-x-2">
-            <span className="text-2xl font-black text-slate-900">{totalSubmissions}</span>
+          <div className="mt-2.5 flex items-baseline space-x-2">
+            <span className="text-2xl font-display font-extrabold text-slate-900">{totalSubmissions}</span>
             <span className="text-[11px] text-slate-400">submissions</span>
           </div>
         </div>
 
-        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-emerald-200 shadow-2xs bg-emerald-50/20">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-emerald-700 uppercase tracking-wider">Visible to Students</span>
-            <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold text-emerald-700 uppercase tracking-wider">Visible</span>
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
               <Eye className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-2 flex items-baseline space-x-2">
-            <span className="text-2xl font-black text-emerald-700">{publishedCount}</span>
+          <div className="mt-2.5 flex items-baseline space-x-2">
+            <span className="text-2xl font-display font-extrabold text-emerald-700">{publishedCount}</span>
             <span className="text-[11px] text-emerald-600 font-semibold">Published</span>
           </div>
         </div>
 
-        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-amber-200 shadow-2xs bg-amber-50/20">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-amber-700 uppercase tracking-wider">Withheld / Hidden</span>
-            <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center">
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold text-amber-700 uppercase tracking-wider">Withheld</span>
+            <div className="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
               <Lock className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-2 flex items-baseline space-x-2">
-            <span className="text-2xl font-black text-amber-700">{withheldCount}</span>
-            <span className="text-[11px] text-amber-600 font-semibold">Private to Admin</span>
+          <div className="mt-2.5 flex items-baseline space-x-2">
+            <span className="text-2xl font-display font-extrabold text-amber-700">{withheldCount}</span>
+            <span className="text-[11px] text-amber-600 font-semibold">Hidden</span>
           </div>
         </div>
 
-        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-2xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-indigo-600 uppercase tracking-wider">Top Score / Avg</span>
-            <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+        <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold text-indigo-600 uppercase tracking-wider">Top Score</span>
+            <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
               <Award className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-2 flex items-baseline space-x-2">
-            <span className="text-2xl font-black text-slate-900">{topScore}</span>
-            <span className="text-[11px] text-slate-400">marks ({avgPercentage}% avg)</span>
+          <div className="mt-2.5 flex flex-wrap items-baseline gap-x-1.5">
+            <span className="text-2xl font-display font-extrabold text-slate-900">{topScore}</span>
+            <span className="text-[11px] text-slate-400">({avgPercentage}% avg)</span>
           </div>
         </div>
       </div>
 
-      <div className="bg-gradient-to-r from-slate-900 to-indigo-950 p-4 sm:p-5 rounded-2xl text-white shadow-md flex flex-wrap items-center justify-between gap-4">
+      <div className="bg-[#0F172A] bg-arch-grid border border-slate-800 p-4 sm:p-5 rounded-2xl text-white shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center space-x-2">
-            <Sparkles className="w-4 h-4 text-indigo-300" />
-            <h3 className="font-bold text-sm text-white">Student Score Visibility Master Control</h3>
+            <Sparkles className="w-4 h-4 text-blue-400 shrink-0" />
+            <h3 className="font-display font-bold text-sm text-white">Student Score Visibility Master Control</h3>
           </div>
-          <p className="text-xs text-slate-300 max-w-2xl">
-            Choose whether candidates can view their marks, percentage, rank, and answer solutions on their student portal. You can release or withhold scores in bulk or individually for any candidate below.
+          <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
+            Choose whether candidates can view their marks, percentage, rank, and answer solutions on their student portal. You can release or withhold scores in bulk or individually below.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="grid grid-cols-1 xs:grid-cols-2 sm:flex items-center gap-2.5 w-full lg:w-auto shrink-0">
           <button
             type="button"
             disabled={bulkLoading || results.length === 0}
             onClick={() => setPendingBulkPublish(true)}
-            className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center space-x-2 shadow-xs transition disabled:opacity-40 cursor-pointer"
+            className="min-h-[44px] justify-center px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center space-x-2 shadow-xs transition disabled:opacity-40 cursor-pointer whitespace-nowrap"
           >
-            <Unlock className="w-4 h-4" />
-            <span>Publish All Scores to Students</span>
+            <Unlock className="w-4 h-4 shrink-0" />
+            <span>Publish All Scores</span>
           </button>
 
           <button
             type="button"
             disabled={bulkLoading || results.length === 0}
             onClick={() => setPendingBulkPublish(false)}
-            className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-bold flex items-center space-x-2 transition disabled:opacity-40 cursor-pointer"
+            className="min-h-[44px] justify-center px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-bold flex items-center space-x-2 transition disabled:opacity-40 cursor-pointer whitespace-nowrap"
           >
-            <Lock className="w-4 h-4 text-amber-400" />
+            <Lock className="w-4 h-4 text-amber-400 shrink-0" />
             <span>Withhold All Scores</span>
           </button>
         </div>
       </div>
 
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-2xs flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center space-x-2 w-full sm:w-auto sm:flex-1 sm:min-w-[240px] min-w-0 max-w-md">
           <div className="relative flex-1 min-w-0">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3.5 sm:top-3" />
             <input
               type="text"
               placeholder="Search candidate name, roll no, or email..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="w-full pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-xl focus:outline-indigo-500 bg-slate-50/50"
+              className="w-full min-h-[44px] pl-9 pr-3 py-2 text-sm sm:text-xs border border-slate-300 rounded-xl focus:outline-indigo-500 bg-slate-50/50"
             />
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs w-full sm:w-auto">
-          <div className="flex items-center space-x-1.5 w-full xs:w-auto min-w-0">
-            <span className="font-semibold text-slate-500 shrink-0">Exam:</span>
-            <select
-              value={selectedExamId}
-              onChange={(e) => setSelectedExamId(e.target.value)}
-              className="flex-1 xs:flex-initial min-w-0 max-w-full px-3 py-2 border border-slate-300 rounded-xl font-medium bg-white focus:outline-indigo-500"
-            >
-              <option value="all">All Examinations ({exams.length})</option>
-              {exams.map((e) => (
-                <option key={e.id} value={e.id}>
-                  {e.name}
-                </option>
-              ))}
-            </select>
-          </div>
+        <div className="grid grid-cols-1 xs:grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 text-xs w-full sm:w-auto">
+          <select
+            value={selectedExamId}
+            onChange={(e) => setSelectedExamId(e.target.value)}
+            aria-label="Filter results by examination"
+            className="min-h-[44px] min-w-0 max-w-full px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-medium bg-white focus:outline-indigo-500"
+          >
+            <option value="all">All Examinations ({exams.length})</option>
+            {exams.map((e) => (
+              <option key={e.id} value={e.id}>
+                {e.name}
+              </option>
+            ))}
+          </select>
 
-          <div className="flex items-center space-x-1.5 w-full xs:w-auto min-w-0">
-            <span className="font-semibold text-slate-500 shrink-0">Status:</span>
-            <select
-              value={visibilityFilter}
-              onChange={(e) => setVisibilityFilter(e.target.value as 'all' | 'published' | 'withheld')}
-              className="flex-1 xs:flex-initial min-w-0 max-w-full px-3 py-2 border border-slate-300 rounded-xl font-medium bg-white focus:outline-indigo-500"
-            >
-              <option value="all">All Statuses ({results.length})</option>
-              <option value="published">Visible to Students ({publishedCount})</option>
-              <option value="withheld">Withheld / Hidden ({withheldCount})</option>
-            </select>
-          </div>
+          <select
+            value={visibilityFilter}
+            onChange={(e) => setVisibilityFilter(e.target.value as 'all' | 'published' | 'withheld')}
+            aria-label="Filter results by visibility"
+            className="min-h-[44px] min-w-0 max-w-full px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-medium bg-white focus:outline-indigo-500"
+          >
+            <option value="all">All Statuses ({results.length})</option>
+            <option value="published">Visible ({publishedCount})</option>
+            <option value="withheld">Withheld ({withheldCount})</option>
+          </select>
         </div>
       </div>
 
       <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs text-slate-700">
+        <div className="md:hidden">
+          {loading ? (
+            <div className="px-4 py-14 text-center text-slate-400">
+              <div className="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600 mb-2" />
+              <p className="font-semibold text-xs text-slate-500">Loading student scores and submissions...</p>
+            </div>
+          ) : filteredResults.length === 0 ? (
+            <div className="px-4 py-14 text-center text-slate-400">
+              <AlertCircle className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+              <p className="font-bold text-slate-600 text-xs">No student exam attempts found</p>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {search ? 'Try clearing your search query.' : 'Students who complete an examination will appear here.'}
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {filteredResults.map((r) => {
+                const isPublished = r.is_published !== 0;
+                const isToggling = togglingId === r.id;
+                const maxMarks = r.total_marks || r.total_questions;
+                const candidateEmail = r.student_email || (r as any).email;
+
+                return (
+                  <div key={r.id} className="p-3.5 space-y-3 bg-white">
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center space-x-2">
+                          <span className="font-mono font-extrabold text-xs text-blue-700 tabular-nums shrink-0">
+                            #{r.rank}
+                          </span>
+                          <span className="font-bold text-slate-900 text-sm leading-tight truncate">
+                            {r.student_name}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 flex flex-wrap items-center gap-x-1.5 mt-0.5 tabular-nums">
+                          <span className="text-slate-700 font-semibold">{r.roll_number}</span>
+                          {candidateEmail && (
+                            <>
+                              <span className="text-slate-300">·</span>
+                              <span className="text-slate-400 truncate max-w-[180px]">{candidateEmail}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isToggling}
+                        onClick={() => handleTogglePublish(r)}
+                        className={`min-h-[44px] px-2.5 py-1.5 rounded-xl font-bold text-[11px] flex items-center space-x-1 transition cursor-pointer shrink-0 whitespace-nowrap border ${
+                          isPublished
+                            ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300'
+                            : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+                        }`}
+                      >
+                        {isToggling ? (
+                          <div className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
+                        ) : isPublished ? (
+                          <>
+                            <Eye className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>Visible</span>
+                          </>
+                        ) : (
+                          <>
+                            <Lock className="w-3.5 h-3.5 text-amber-600" />
+                            <span>Hidden</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                      <span className="font-bold text-slate-800 truncate">{r.exam_name}</span>
+                      <span className="text-[10px] text-slate-400 tabular-nums">
+                        {r.created_at && !Number.isNaN(new Date(r.created_at).getTime())
+                          ? new Date(r.created_at).toLocaleString([], {
+                              dateStyle: 'medium',
+                              timeStyle: 'short'
+                            })
+                          : 'N/A'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 border border-slate-200 rounded-xl p-2.5 tabular-nums">
+                      <div>
+                        <span className="text-[10px] font-bold uppercase text-slate-500 block">Final Score</span>
+                        <span className="font-black text-slate-900 text-sm">
+                          {r.final_score} <span className="text-[11px] font-normal text-slate-400">/ {maxMarks}</span>
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-bold uppercase text-slate-500 block">Percent / Acc</span>
+                        <span className="font-black text-emerald-600 text-sm">{r.percentage}%</span>
+                        <span className="text-[10px] text-blue-600 font-bold block">{r.accuracy}% acc</span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-bold uppercase text-slate-500 block">C / W / U</span>
+                        <div className="font-mono text-xs font-bold mt-0.5">
+                          <span className="text-emerald-700">+{r.correct}</span>
+                          <span className="text-slate-300 mx-0.5">/</span>
+                          <span className="text-rose-600">-{r.wrong}</span>
+                          <span className="text-slate-300 mx-0.5">/</span>
+                          <span className="text-slate-500">{r.unanswered}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSendWhatsApp(r)}
+                        className="min-h-[44px] rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 flex items-center justify-center cursor-pointer"
+                        title="WhatsApp"
+                      >
+                        <WhatsAppIcon className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sendingEmailId === r.id}
+                        onClick={() => handleSendEmail(r.id, candidateEmail)}
+                        className="min-h-[44px] rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 flex items-center justify-center cursor-pointer disabled:opacity-50"
+                        title="Email"
+                      >
+                        <Mail className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={allowingReattemptAttemptId === r.attempt_id}
+                        onClick={() => handleAllowCandidateReattempt(r.attempt_id, r.student_name || 'Candidate')}
+                        className="min-h-[44px] rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 flex items-center justify-center cursor-pointer disabled:opacity-50"
+                        title="Grant Re-attempt"
+                      >
+                        <RotateCcw
+                          className={`w-4 h-4 ${
+                            allowingReattemptAttemptId === r.attempt_id ? 'animate-spin' : ''
+                          }`}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openScorecardModal(r.attempt_id)}
+                        className="min-h-[44px] px-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] flex items-center justify-center space-x-1 cursor-pointer whitespace-nowrap"
+                        title="Open Marksheet"
+                      >
+                        <FileText className="w-3.5 h-3.5 shrink-0" />
+                        <span>Sheet</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full min-w-[820px] text-left text-xs text-slate-700">
             <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
               <tr>
                 <th className="px-5 py-3.5">Rank</th>
@@ -634,9 +792,9 @@ Begusarai Digital Center`;
                   const maxMarks = r.total_marks || r.total_questions;
 
                   return (
-                    <tr key={r.id} className="hover:bg-slate-50/80 transition">
+                    <tr key={r.id} className="hover:bg-slate-50/80 transition tabular-nums">
                       <td className="px-5 py-4">
-                        <span className="w-7 h-7 rounded-full bg-indigo-50 text-indigo-700 font-black inline-flex items-center justify-center border border-indigo-200 text-xs">
+                        <span className="font-mono font-extrabold text-xs text-blue-700">
                           #{r.rank}
                         </span>
                       </td>
@@ -644,13 +802,14 @@ Begusarai Digital Center`;
                       <td className="px-5 py-4">
                         <div className="font-bold text-slate-900 text-sm">{r.student_name}</div>
                         <div className="text-[11px] font-mono text-slate-500 flex items-center space-x-1.5 mt-0.5">
-                          <span className="bg-slate-100 px-1.5 py-0.5 rounded text-slate-700 font-semibold">
-                            {r.roll_number}
-                          </span>
+                          <span className="text-slate-700 font-semibold">{r.roll_number}</span>
                           {(r.student_email || (r as any).email) && (
-                            <span className="text-slate-400 truncate max-w-[140px]">
-                              {r.student_email || (r as any).email}
-                            </span>
+                            <>
+                              <span className="text-slate-300">·</span>
+                              <span className="text-slate-400 truncate max-w-[140px]">
+                                {r.student_email || (r as any).email}
+                              </span>
+                            </>
                           )}
                         </div>
                       </td>

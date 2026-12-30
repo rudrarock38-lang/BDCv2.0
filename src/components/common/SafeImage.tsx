@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { normalizeImageUrl, getProxyImageUrl } from '../../lib/imageUtils';
-import { ImageOff, ExternalLink, Loader2, ZoomIn } from 'lucide-react';
+import { extractGoogleDriveFileId, getImageCandidateUrls } from '../../lib/imageUtils';
+import { getGoogleAccessToken, hasGoogleDriveToken } from '../../lib/googleAuth';
+import { ImageOff, ExternalLink, Loader2, ZoomIn, RotateCw } from 'lucide-react';
 
 interface SafeImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageElement>, 'src'> {
   src?: string | null;
@@ -24,50 +25,97 @@ export const SafeImage: React.FC<SafeImageProps> = ({
   aspectRatioClass,
   ...rest
 }) => {
-  const normalizedInitial = normalizeImageUrl(src);
-  const [currentSrc, setCurrentSrc] = useState<string>(normalizedInitial);
-  const [status, setStatus] = useState<'loading' | 'loaded' | 'error'>(normalizedInitial ? 'loading' : 'error');
+  const candidatesRef = useRef<string[]>(getImageCandidateUrls(src));
+  const candidateIndexRef = useRef<number>(0);
+  const triedDriveAuthRef = useRef<boolean>(false);
+  const blobUrlRef = useRef<string | null>(null);
 
-  const hasAttemptedProxyRef = useRef<boolean>(false);
-  const currentSrcRef = useRef<string>(normalizedInitial);
-  currentSrcRef.current = currentSrc;
+  const initialSrc = candidatesRef.current[0] || '';
+  const [currentSrc, setCurrentSrc] = useState<string>(initialSrc);
+  const [status, setStatus] = useState<'loading' | 'loaded' | 'error'>(initialSrc ? 'loading' : 'error');
+
+  const revokeBlob = useCallback(() => {
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+  }, []);
+
+  const resetAndLoad = useCallback(() => {
+    revokeBlob();
+    const list = getImageCandidateUrls(src);
+    candidatesRef.current = list;
+    candidateIndexRef.current = 0;
+    triedDriveAuthRef.current = false;
+    const first = list[0] || '';
+    const nextStatus = first ? 'loading' : 'error';
+    setCurrentSrc((prev) => (prev === first ? prev : first));
+    setStatus((prev) => (prev === nextStatus ? prev : nextStatus));
+  }, [src, revokeBlob]);
 
   useEffect(() => {
-    const nextNorm = normalizeImageUrl(src);
-    hasAttemptedProxyRef.current = false;
-    currentSrcRef.current = nextNorm;
-    setCurrentSrc(nextNorm);
-    setStatus(nextNorm ? 'loading' : 'error');
-  }, [src]);
+    resetAndLoad();
+    return () => {
+      revokeBlob();
+    };
+  }, [resetAndLoad, revokeBlob]);
+
+  const tryAuthenticatedDriveFetch = useCallback(async (fileId: string): Promise<boolean> => {
+    try {
+      if (!hasGoogleDriveToken()) return false;
+      const token = await getGoogleAccessToken();
+      if (!token) return false;
+      const resp = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      if (!resp.ok) return false;
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.startsWith('image/')) return false;
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) return false;
+      revokeBlob();
+      const objUrl = URL.createObjectURL(blob);
+      blobUrlRef.current = objUrl;
+      setCurrentSrc(objUrl);
+      setStatus('loading');
+      return true;
+    } catch {
+      return false;
+    }
+  }, [revokeBlob]);
 
   const handleError = useCallback(() => {
-    const activeUrl = currentSrcRef.current;
-    if (
-      !hasAttemptedProxyRef.current &&
-      activeUrl &&
-      !activeUrl.startsWith('data:') &&
-      !activeUrl.startsWith('blob:') &&
-      !activeUrl.startsWith('/api/image-proxy') &&
-      !activeUrl.startsWith('/uploads/')
-    ) {
-      hasAttemptedProxyRef.current = true;
-      const proxiedUrl = getProxyImageUrl(activeUrl);
-      if (proxiedUrl && proxiedUrl !== activeUrl) {
-        currentSrcRef.current = proxiedUrl;
-        setCurrentSrc(proxiedUrl);
-        setStatus('loading');
-        return;
-      }
+    const nextIdx = candidateIndexRef.current + 1;
+    if (nextIdx < candidatesRef.current.length) {
+      candidateIndexRef.current = nextIdx;
+      const nextUrl = candidatesRef.current[nextIdx];
+      setCurrentSrc(nextUrl);
+      setStatus('loading');
+      return;
+    }
+
+    const driveFileId = extractGoogleDriveFileId(src);
+    if (driveFileId && !triedDriveAuthRef.current) {
+      triedDriveAuthRef.current = true;
+      void tryAuthenticatedDriveFetch(driveFileId).then((ok) => {
+        if (!ok) {
+          setStatus('error');
+        }
+      });
+      return;
     }
 
     setStatus('error');
-  }, []);
+  }, [src, tryAuthenticatedDriveFetch]);
 
   const handleLoad = useCallback(() => {
     setStatus('loaded');
   }, []);
 
-  if (!src || !normalizedInitial) {
+  if (!src || !candidatesRef.current.length) {
     return null;
   }
 
@@ -100,18 +148,31 @@ export const SafeImage: React.FC<SafeImageProps> = ({
             <span>{fallbackLabel || 'Image preview unavailable'}</span>
           </div>
           <p className="text-[10px] text-slate-500 leading-tight">
-            The image host may be restricted or link may need public sharing.
+            Google Drive file public sharing off ho sakta hai ("Anyone with the link" check karein).
           </p>
-          <a
-            href={src}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className="inline-flex items-center space-x-1 text-[11px] font-bold text-indigo-600 hover:text-indigo-800 bg-white px-2 py-0.5 rounded border border-indigo-200 shadow-2xs"
-          >
-            <span>Open Link in New Tab</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
+          <div className="flex items-center justify-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                resetAndLoad();
+              }}
+              className="inline-flex items-center space-x-1 text-[11px] font-bold text-slate-700 hover:text-slate-900 bg-white px-2 py-0.5 rounded border border-slate-200 shadow-2xs cursor-pointer"
+            >
+              <RotateCw className="w-3 h-3" />
+              <span>Retry</span>
+            </button>
+            <a
+              href={src}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              className="inline-flex items-center space-x-1 text-[11px] font-bold text-indigo-600 hover:text-indigo-800 bg-white px-2 py-0.5 rounded border border-indigo-200 shadow-2xs"
+            >
+              <span>Open Link in New Tab</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
         </div>
       )}
 
@@ -123,3 +184,4 @@ export const SafeImage: React.FC<SafeImageProps> = ({
     </div>
   );
 };
+

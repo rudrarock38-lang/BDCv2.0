@@ -10,17 +10,24 @@ import nodemailer from 'nodemailer';
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+import { initPhase1DatabaseSchema, initPhase2DatabaseSchema } from './server/ai-pyq/schema.js';
+import { createPhase1Router } from './server/ai-pyq/phase1Router.js';
+import { createPyqQueueManager } from './server/ai-pyq/queueWorker.js';
+import { createPhase2Router } from './server/ai-pyq/phase2Router.js';
+import { initVisualPdfDatabaseSchema } from './server/visual-pdf/schema.js';
+import { createVisualPdfWorker } from './server/visual-pdf/jobWorker.js';
+import { createVisualPdfRouter } from './server/visual-pdf/router.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'cbt.sqlite');
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 const GEMINI_MODEL = 'gemini-4-hydrogen';
-const GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 const ADMIN_EMAILS = new Set([
   'rudrarock38@gmail.com',
-  'srkmalhotra92@gmail.com',
+  'rudrap851@gmail.com',
 ]);
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -57,19 +64,43 @@ try {
   firebaseCfg = {};
 }
 
-// Gemini client helper (strictly server-side)
+// Gemini client pool helper (strictly server-side; supports optional backup keys via Secrets)
+function getConfiguredGeminiKeys(): string[] {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GEMINI_API_KEY_2,
+    process.env.GEMINI_API_KEY_3,
+    process.env.GEMINI_BACKUP_API_KEY,
+  ];
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const raw of candidates) {
+    const k = String(raw || '').trim();
+    if (!k || k === 'MY_GEMINI_API_KEY' || seen.has(k)) continue;
+    seen.add(k);
+    valid.push(k);
+  }
+  return valid;
+}
+
+function getGeminiClients(): GoogleGenAI[] {
+  return getConfiguredGeminiKeys().map(
+    (apiKey) =>
+      new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          timeout: 90000,
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      })
+  );
+}
+
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      timeout: 90000,
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  const clients = getGeminiClients();
+  return clients[0] || null;
 }
 
 // ---------------------------------------------------------------------------
@@ -586,11 +617,13 @@ async function initDatabase() {
       status TEXT DEFAULT 'live',
       instructions TEXT,
       is_active INTEGER DEFAULT 1,
+      is_locked INTEGER DEFAULT 0,
       results_published INTEGER DEFAULT 1,
       admit_card_enabled INTEGER DEFAULT 1,
       allow_reattempt INTEGER DEFAULT 1,
       max_attempts INTEGER DEFAULT 0,
       require_gate_verification INTEGER DEFAULT 0,
+      calculator_enabled INTEGER DEFAULT 1,
       created_at TEXT NOT NULL
     );
 
@@ -672,9 +705,157 @@ async function initDatabase() {
       used INTEGER DEFAULT 0,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS registration_otps (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      name TEXT NOT NULL,
+      mobile TEXT,
+      password_hash TEXT NOT NULL,
+      otp_hash TEXT NOT NULL,
+      attempts INTEGER DEFAULT 0,
+      expires_at INTEGER NOT NULL,
+      used INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS email_senders (
+      id TEXT PRIMARY KEY,
+      label TEXT,
+      email TEXT UNIQUE NOT NULL,
+      app_password TEXT NOT NULL,
+      smtp_host TEXT DEFAULT 'smtp.gmail.com',
+      smtp_port INTEGER DEFAULT 587,
+      daily_limit INTEGER DEFAULT 480,
+      sent_today INTEGER DEFAULT 0,
+      last_sent_date TEXT,
+      is_primary INTEGER DEFAULT 0,
+      is_enabled INTEGER DEFAULT 1,
+      status TEXT DEFAULT 'active',
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS approved_admin_emails (
+      id TEXT PRIMARY KEY,
+      email TEXT UNIQUE NOT NULL,
+      name TEXT,
+      notes TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      added_by TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS question_folders (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      slug TEXT UNIQUE,
+      description TEXT,
+      color TEXT DEFAULT 'indigo',
+      sort_order INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS question_files (
+      id TEXT PRIMARY KEY,
+      folder_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      original_filename TEXT,
+      source_type TEXT DEFAULT 'official_pyq',
+      exam_name TEXT,
+      pyq_year TEXT,
+      shift TEXT,
+      description TEXT,
+      is_published_to_students INTEGER NOT NULL DEFAULT 0,
+      published_exam_id TEXT,
+      duration_minutes INTEGER DEFAULT 60,
+      positive_marks REAL DEFAULT 2,
+      negative_marks REAL DEFAULT 0.5,
+      language_mode TEXT DEFAULT 'bilingual',
+      created_at TEXT NOT NULL,
+      updated_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS question_file_items (
+      id TEXT PRIMARY KEY,
+      file_id TEXT NOT NULL,
+      question_id TEXT NOT NULL,
+      order_index INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      UNIQUE(file_id, question_id)
+    );
   `);
 
+  // Ensure hierarchical PYQ folder & date/tier columns on existing SQLite databases
+  const ensureTableCol = (table: string, col: string, defSql: string) => {
+    const cols = dbAll<{ name: string }>(`PRAGMA table_info(${table})`);
+    if (!cols.some((c) => String(c.name).toLowerCase() === col.toLowerCase())) {
+      db.run(`ALTER TABLE ${table} ADD COLUMN ${col} ${defSql};`);
+    }
+  };
+  ensureTableCol('question_folders', 'parent_id', 'TEXT');
+  ensureTableCol('question_folders', 'folder_type', "TEXT DEFAULT 'category'");
+  ensureTableCol('question_folders', 'default_duration', 'INTEGER DEFAULT 60');
+  ensureTableCol('question_folders', 'default_pos_marks', 'REAL DEFAULT 2');
+  ensureTableCol('question_folders', 'default_neg_marks', 'REAL DEFAULT 0.5');
+  ensureTableCol('question_folders', 'default_total_q', 'INTEGER DEFAULT 100');
+  ensureTableCol('question_files', 'exam_date', 'TEXT');
+  ensureTableCol('question_files', 'tier', 'TEXT');
+  ensureTableCol('question_files', 'total_marks', 'REAL');
+  ensureTableCol('question_files', 'publish_status', "TEXT DEFAULT 'draft'");
+  ensureTableCol('question_files', 'start_datetime', 'TEXT');
+  ensureTableCol('question_files', 'end_datetime', 'TEXT');
+  db.run(
+    "UPDATE question_files SET publish_status = CASE WHEN is_published_to_students = 1 THEN 'live' ELSE 'draft' END WHERE publish_status IS NULL OR publish_status = ''"
+  );
+  ensureTableCol('exams', 'sub_exam', 'TEXT');
+  ensureTableCol('exams', 'pyq_year', 'TEXT');
+  ensureTableCol('exams', 'exam_date', 'TEXT');
+  ensureTableCol('exams', 'shift', 'TEXT');
+  ensureTableCol('exams', 'tier', 'TEXT');
+  ensureTableCol('exams', 'calculator_enabled', 'INTEGER DEFAULT 1');
+  ensureTableCol('exams', 'is_locked', 'INTEGER DEFAULT 0');
+
   seedInitialData();
+  ensureVaultFoldersAndBackfill();
+  initPhase1DatabaseSchema({
+    db,
+    dbAll,
+    dbGet,
+    dbRun,
+    getSetting,
+    setSetting,
+    makeId,
+    dataDir: DATA_DIR,
+    dbPath: DB_PATH,
+    adminEmails: ADMIN_EMAILS,
+  });
+  initPhase2DatabaseSchema({
+    db,
+    dbAll,
+    dbGet,
+    dbRun,
+    getSetting,
+    setSetting,
+    makeId,
+    dataDir: DATA_DIR,
+    dbPath: DB_PATH,
+    adminEmails: ADMIN_EMAILS,
+  });
+  initVisualPdfDatabaseSchema({
+    db,
+    dbAll,
+    dbGet,
+    dbRun,
+    getSetting,
+    setSetting,
+    makeId,
+    dataDir: DATA_DIR,
+    dbPath: DB_PATH,
+  });
   persistDbImmediate();
 }
 
@@ -688,13 +869,14 @@ function seedInitialData() {
     default_marks: '2.0',
     default_negative_marks: '0.5',
     allow_student_registration: 'true',
-    student_reg_otp_enabled: 'false',
+    student_reg_otp_enabled: 'true',
     show_result_immediately: 'true',
     exam_access_mode: 'custom_or_open',
     require_gate_verification: 'false',
+    student_calculator_enabled: 'true',
     smtp_host: 'smtp.gmail.com',
     smtp_port: '587',
-    smtp_user: 'rudrarock38@gmail.com',
+    smtp_user: '',
   };
   for (const [k, v] of Object.entries(defaults)) {
     const exists = dbGet('SELECT key FROM settings WHERE key = ?', [k]);
@@ -702,20 +884,47 @@ function seedInitialData() {
       dbRun('INSERT INTO settings (key, value) VALUES (?, ?)', [k, v]);
     }
   }
+  if (!dbGet('SELECT key FROM settings WHERE key = ?', ['registration_otp_v2_enforced'])) {
+    setSetting('student_reg_otp_enabled', 'true');
+    setSetting('registration_otp_v2_enforced', '1');
+  }
 
-  // Ensure bootstrap admin accounts exist
+  seedEmailSendersPool();
+
+  // Ensure ONLY the two permanent direct Super Admin accounts are seeded
   const adminSeeds = [
-    { id: 'admin_rudra', name: 'Rudra Pratap (Admin)', email: 'rudrarock38@gmail.com', roll: 'ADMIN-001' },
-    { id: 'admin_srk', name: 'Center Controller', email: 'srkmalhotra92@gmail.com', roll: 'ADMIN-002' },
+    { id: 'admin_rudra', name: 'Rudra Pratap (Super Admin)', email: 'rudrarock38@gmail.com', roll: 'ADMIN-001' },
+    { id: 'admin_rudra2', name: 'Rudra Admin (Direct)', email: 'rudrap851@gmail.com', roll: 'ADMIN-RUDRA2' },
   ];
   for (const a of adminSeeds) {
-    const existing = dbGet('SELECT id FROM users WHERE LOWER(email) = LOWER(?)', [a.email]);
+    const existing = dbGet<any>('SELECT id, role FROM users WHERE LOWER(email) = LOWER(?)', [a.email]);
     if (!existing) {
+      const rollTaken = dbGet('SELECT id FROM users WHERE roll_number = ?', [a.roll]);
+      const safeRoll = rollTaken ? `ADMIN-${Date.now().toString().slice(-4)}-${Math.floor(Math.random() * 90 + 10)}` : a.roll;
       dbRun(
         `INSERT INTO users (id, name, email, mobile, roll_number, password_hash, role, status, admit_card_enabled, email_verified, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 'admin', 'active', 1, 1, ?, ?)`,
-        [a.id, a.name, a.email, '9876543210', a.roll, hashPassword('admin123'), now, now]
+        [a.id, a.name, a.email, '9876543210', safeRoll, hashPassword('admin123'), now, now]
       );
+    } else if (existing.role !== 'admin') {
+      dbRun("UPDATE users SET role = 'admin', status = 'active', email_verified = 1, updated_at = ? WHERE id = ?", [
+        now,
+        existing.id,
+      ]);
+    }
+  }
+
+  // Enforce strict rule: demote any legacy admin account whose email is neither a direct Super Admin nor actively approved
+  const existingAdmins = dbAll<any>("SELECT id, email FROM users WHERE role = 'admin'");
+  for (const adm of existingAdmins) {
+    const clean = String(adm.email || '').trim().toLowerCase();
+    if (ADMIN_EMAILS.has(clean)) continue;
+    const approvedRow = dbGet<any>(
+      'SELECT id FROM approved_admin_emails WHERE LOWER(email) = LOWER(?) AND is_active = 1',
+      [clean]
+    );
+    if (!approvedRow) {
+      dbRun("UPDATE users SET role = 'student', updated_at = ? WHERE id = ?", [now, adm.id]);
     }
   }
 
@@ -1000,10 +1209,705 @@ function seedInitialData() {
 }
 
 // ---------------------------------------------------------------------------
+// Question Vault (Folders & Files) Helpers
+// ---------------------------------------------------------------------------
+function slugifyVaultName(val: string): string {
+  return String(val || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'general';
+}
+
+function detectSubExamMatch(hintText?: string | null): { categoryId: string; subFolderId?: string } | null {
+  const s = String(hintText || '')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ');
+  if (!s.trim()) return null;
+
+  // Specific Sub-Exam detection (Testbook-style granular folder routing)
+  const subRules: Array<[RegExp, string, string]> = [
+    [/\b(ssc\s*cgl|cgl\s*tier)\b/, 'fld_ssc', 'fld_ssc_cgl'],
+    [/\b(ssc\s*chsl|chsl)\b/, 'fld_ssc', 'fld_ssc_chsl'],
+    [/\b(ssc\s*mts|havaldar|mts)\b/, 'fld_ssc', 'fld_ssc_mts'],
+    [/\b(ssc\s*cpo|cpo)\b/, 'fld_ssc', 'fld_ssc_cpo'],
+    [/\b(ssc\s*gd|gd\s*constable)\b/, 'fld_ssc', 'fld_ssc_gd'],
+    [/\b(selection\s*post|phase\s*x)\b/, 'fld_ssc', 'fld_ssc_selpost'],
+    [/\b(steno|stenographer)\b/, 'fld_ssc', 'fld_ssc_steno'],
+    [/\b(delhi\s*police)\b/, 'fld_ssc', 'fld_ssc_dp'],
+    [/\b(ssc\s*je)\b/, 'fld_ssc', 'fld_ssc_je'],
+    [/\b(rrb\s*ntpc|ntpc)\b/, 'fld_railway', 'fld_rrb_ntpc'],
+    [/\b(group\s*d|level\s*1)\b/, 'fld_railway', 'fld_rrb_group_d'],
+    [/\b(rrb\s*alp|alp)\b/, 'fld_railway', 'fld_rrb_alp'],
+    [/\b(rrb\s*technician|technician)\b/, 'fld_railway', 'fld_rrb_tech'],
+    [/\b(rpf\s*si)\b/, 'fld_railway', 'fld_rrb_rpf_si'],
+    [/\b(rpf)\b/, 'fld_railway', 'fld_rrb_rpf_const'],
+    [/\b(rrb\s*je)\b/, 'fld_railway', 'fld_rrb_je'],
+    [/\b(ibps\s*rrb\s*po)\b/, 'fld_banking', 'fld_bank_rrb_po'],
+    [/\b(ibps\s*rrb\s*clerk)\b/, 'fld_banking', 'fld_bank_rrb_clerk'],
+    [/\b(ibps\s*po)\b/, 'fld_banking', 'fld_bank_ibps_po'],
+    [/\b(ibps\s*clerk)\b/, 'fld_banking', 'fld_bank_ibps_clerk'],
+    [/\b(sbi\s*po)\b/, 'fld_banking', 'fld_bank_sbi_po'],
+    [/\b(sbi\s*clerk|sbi\s*ja)\b/, 'fld_banking', 'fld_bank_sbi_clerk'],
+    [/\b(rbi\s*grade\s*b)\b/, 'fld_banking', 'fld_bank_rbi_b'],
+    [/\b(rbi\s*assistant)\b/, 'fld_banking', 'fld_bank_rbi_asst'],
+    [/\b(lic\s*aao|lic\s*ado|lic)\b/, 'fld_banking', 'fld_bank_lic'],
+    [/\b(upsc\s*cse|ias\s*prelims)\b/, 'fld_upsc', 'fld_upsc_cse'],
+    [/\b(cds)\b/, 'fld_upsc', 'fld_upsc_cds'],
+    [/\b(nda)\b/, 'fld_upsc', 'fld_upsc_nda'],
+    [/\b(capf)\b/, 'fld_upsc', 'fld_upsc_capf'],
+    [/\b(epfo|apfc)\b/, 'fld_upsc', 'fld_upsc_epfo'],
+    [/\b(bpsc\s*tre|tre\s*[123])\b/, 'fld_teaching', 'fld_teach_bpsctre'],
+    [/\b(bihar\s*stet|stet)\b/, 'fld_teaching', 'fld_teach_bstet'],
+    [/\b(ctet)\b/, 'fld_teaching', 'fld_teach_ctet'],
+    [/\b(uptet)\b/, 'fld_teaching', 'fld_teach_uptet'],
+    [/\b(kvs)\b/, 'fld_teaching', 'fld_teach_kvs'],
+    [/\b(dsssb)\b/, 'fld_teaching', 'fld_teach_dsssb'],
+    [/\b(bpsc)\b/, 'fld_state', 'fld_state_bpsc'],
+    [/\b(bssc)\b/, 'fld_state', 'fld_state_bssc'],
+    [/\b(uppsc|uppcs)\b/, 'fld_state', 'fld_state_uppsc'],
+    [/\b(upsssc\s*pet|upsssc)\b/, 'fld_state', 'fld_state_upsssc_pet'],
+    [/\b(mppsc)\b/, 'fld_state', 'fld_state_mppsc'],
+    [/\b(rpsc|ras)\b/, 'fld_state', 'fld_state_ras'],
+    [/\b(bihar\s*police\s*si|bihar\s*daroga|daroga)\b/, 'fld_defence', 'fld_def_bihar_si'],
+    [/\b(bihar\s*police)\b/, 'fld_defence', 'fld_def_bihar_const'],
+    [/\b(up\s*police\s*si|upsi)\b/, 'fld_defence', 'fld_def_up_si'],
+    [/\b(up\s*police)\b/, 'fld_defence', 'fld_def_up_const'],
+    [/\b(agniveer|army|navy|airforce|air\s*force)\b/, 'fld_defence', 'fld_def_agniveer'],
+    [/\b(bsf|crpf|cisf|itbp|ssb)\b/, 'fld_defence', 'fld_def_paramilitary'],
+    [/\b(gate)\b/, 'fld_engineering', 'fld_eng_gate'],
+    [/\b(isro|barc|drdo)\b/, 'fld_engineering', 'fld_eng_isro'],
+    [/\b(cuet\s*pg)\b/, 'fld_entrance', 'fld_ent_cuet_pg'],
+    [/\b(cuet)\b/, 'fld_entrance', 'fld_ent_cuet_ug'],
+    [/\b(ugc\s*net|net\s*jrf)\b/, 'fld_entrance', 'fld_ent_ugc_net'],
+    [/\b(clat)\b/, 'fld_entrance', 'fld_ent_clat'],
+  ];
+  for (const [re, catId, subId] of subRules) {
+    if (re.test(s)) return { categoryId: catId, subFolderId: subId };
+  }
+  return null;
+}
+
+function detectCategoryFolderName(hintText?: string | null): string {
+  const s = String(hintText || '')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ');
+  if (!s.trim()) return 'General Uploads';
+  if (/\b(ssc|cgl|chsl|mts|cpo|gd|steno|stenographer|selection\s*post|delhi\s*police)\b/.test(s)) return 'SSC';
+  if (/\b(rrb|ntpc|railway|railways|group\s*d|alp|technician|rpf)\b/.test(s)) return 'Railway (RRB)';
+  if (/\b(ibps|sbi|rbi|nabard|lic|bank|banking|po|clerk)\b/.test(s)) return 'Banking';
+  if (/\b(upsc|ias|ips|cds|nda|capf|epfo|cse)\b/.test(s)) return 'UPSC';
+  if (/\b(ctet|stet|uptet|btet|tet|kvs|nvs|dsssb|teaching|tre)\b/.test(s)) return 'Teaching Exams';
+  if (/\b(agniveer|army|navy|airforce|air\s*force|defence|defense|police|daroga|constable|bsf|crpf|cisf)\b/.test(s)) return 'Police & Defence';
+  if (/\b(bpsc|bssc|uppsc|upsssc|mppsc|rpsc|ras)\b/.test(s)) return 'State Exams';
+  if (/\b(gate|isro|barc|drdo|ae\s*je)\b/.test(s)) return 'Engineering & Technical';
+  if (/\b(cuet|clat|ugc\s*net|cat|xat)\b/.test(s)) return 'Entrance & Other Exams';
+  return 'General Uploads';
+}
+
+function findOrCreateQuestionFolder(opts: {
+  folderId?: string | null;
+  folderName?: string | null;
+  hintText?: string | null;
+  parentId?: string | null;
+}): any {
+  const now = new Date().toISOString();
+  if (opts.folderId) {
+    const byId = dbGet<any>('SELECT * FROM question_folders WHERE id = ?', [String(opts.folderId)]);
+    if (byId) return byId;
+  }
+
+  const rawName = String(opts.folderName || '').trim();
+  if (rawName) {
+    const existingByName = dbGet<any>('SELECT * FROM question_folders WHERE LOWER(name) = LOWER(?)', [rawName]);
+    if (existingByName) return existingByName;
+  }
+
+  // Try granular sub-exam folder detection when no explicit folderName was supplied
+  if (!rawName && opts.hintText) {
+    const subMatch = detectSubExamMatch(opts.hintText);
+    if (subMatch?.subFolderId) {
+      const subRow = dbGet<any>('SELECT * FROM question_folders WHERE id = ?', [subMatch.subFolderId]);
+      if (subRow) return subRow;
+    }
+  }
+
+  const targetName = rawName || detectCategoryFolderName(opts.hintText);
+  const existing = dbGet<any>('SELECT * FROM question_folders WHERE LOWER(name) = LOWER(?)', [targetName]);
+  if (existing) return existing;
+
+  const baseSlug = slugifyVaultName(targetName);
+  const slugConflict = dbGet<any>('SELECT id FROM question_folders WHERE slug = ?', [baseSlug]);
+  const finalSlug = slugConflict ? `${baseSlug}-${Date.now().toString().slice(-4)}` : baseSlug;
+  const folderId = `fld_${baseSlug.replace(/-/g, '_')}_${Date.now().toString().slice(-4)}`;
+  const folderType = opts.parentId ? 'exam' : 'category';
+
+  dbRun(
+    `INSERT INTO question_folders (id, name, slug, parent_id, folder_type, description, color, sort_order, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'indigo', 10, ?, ?)`,
+    [folderId, targetName, finalSlug, opts.parentId || null, folderType, `${targetName} question files & previous year papers`, now, now]
+  );
+  return dbGet<any>('SELECT * FROM question_folders WHERE id = ?', [folderId]);
+}
+
+function cleanUploadedFilename(rawName?: string | null): string {
+  if (!rawName) return '';
+  return String(rawName)
+    .replace(/\.(csv|xlsx|xls|json|pdf|txt)$/i, '')
+    .replace(/[_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getVaultFileQuestionIds(fileId: string): string[] {
+  return dbAll<{ question_id: string }>(
+    'SELECT question_id FROM question_file_items WHERE file_id = ? ORDER BY order_index ASC, created_at ASC',
+    [fileId]
+  ).map((r) => r.question_id);
+}
+
+function getEnrichedVaultFile(fileId: string): any | null {
+  const row = dbGet<any>(
+    `SELECT qf.*, f.name as folder_name, f.parent_id as parent_folder_id, pf.name as parent_folder_name,
+      e.status as published_exam_status,
+      (SELECT COUNT(*) FROM question_file_items qfi WHERE qfi.file_id = qf.id) as question_count
+     FROM question_files qf
+     LEFT JOIN question_folders f ON qf.folder_id = f.id
+     LEFT JOIN question_folders pf ON f.parent_id = pf.id
+     LEFT JOIN exams e ON qf.published_exam_id = e.id
+     WHERE qf.id = ?`,
+    [fileId]
+  );
+  if (!row) return null;
+  return {
+    ...row,
+    question_ids: getVaultFileQuestionIds(fileId),
+  };
+}
+
+function normalizeVaultPublishStatus(rawStatus: any, isPublishedFlag?: any): 'draft' | 'scheduled' | 'live' {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (s === 'live' || s === 'scheduled' || s === 'draft') return s;
+  return isPublishedFlag ? 'live' : 'draft';
+}
+
+function promoteDueScheduledExams(): void {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const scheduledExams = dbAll<{ id: string; start_datetime: string | null }>(
+    "SELECT id, start_datetime FROM exams WHERE status = 'scheduled' AND start_datetime IS NOT NULL AND start_datetime != ''"
+  );
+  let changed = false;
+  for (const ex of scheduledExams) {
+    const ts = Date.parse(String(ex.start_datetime || ''));
+    if (!Number.isNaN(ts) && ts <= nowMs) {
+      dbRun("UPDATE exams SET status = 'live' WHERE id = ?", [ex.id]);
+      dbRun(
+        "UPDATE question_files SET publish_status = 'live', is_published_to_students = 1, updated_at = ? WHERE published_exam_id = ?",
+        [nowIso, ex.id]
+      );
+      changed = true;
+    }
+  }
+  if (changed) {
+    persistDbImmediate();
+  }
+}
+
+function syncPublishedExamForVaultFile(fileId: string): any | null {
+  const file = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [fileId]);
+  if (!file) return null;
+
+  const folder = dbGet<any>('SELECT * FROM question_folders WHERE id = ?', [file.folder_id]);
+  const parentFolder = folder?.parent_id
+    ? dbGet<any>('SELECT * FROM question_folders WHERE id = ?', [folder.parent_id])
+    : null;
+  const items = dbAll<{ question_id: string; marks: number }>(
+    `SELECT qfi.question_id, q.marks
+     FROM question_file_items qfi
+     JOIN questions q ON qfi.question_id = q.id
+     WHERE qfi.file_id = ?
+     ORDER BY qfi.order_index ASC, qfi.created_at ASC`,
+    [fileId]
+  );
+
+  const totalQ = items.length;
+  const summedMarks = items.reduce((sum, it) => sum + (Number(it.marks) || Number(file.positive_marks) || 1), 0);
+  const explicitTotalMarks =
+    file.total_marks !== null && file.total_marks !== undefined && Number(file.total_marks) > 0
+      ? Number(file.total_marks)
+      : null;
+  const resolvedTotalMarks = explicitTotalMarks ?? (summedMarks || totalQ * (Number(file.positive_marks) || 1));
+
+  const targetStatus = normalizeVaultPublishStatus(file.publish_status, file.is_published_to_students);
+  const now = new Date().toISOString();
+  const defaultEnd = new Date(Date.now() + 365 * 86400000).toISOString();
+  const categoryName = parentFolder?.name || folder?.name || file.exam_name || 'PYQ';
+  const subExamName = parentFolder ? folder?.name : (file.exam_name || folder?.name || 'PYQ');
+  const resolvedDescription =
+    file.description ||
+    `${subExamName} Practice Test (${[file.exam_date, file.shift, file.pyq_year].filter(Boolean).join(' · ') || 'PYQ'})`;
+
+  let exam = file.published_exam_id ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [file.published_exam_id]) : null;
+
+  if (!exam) {
+    if ((targetStatus === 'live' || targetStatus === 'scheduled') && totalQ > 0) {
+      const newExamId = makeId('exam');
+      dbRun(
+        `INSERT INTO exams (
+          id, name, exam_code, exam_category, exam_type, sub_exam, pyq_year, exam_date, shift, tier,
+          description, total_questions, total_marks, passing_marks, duration_minutes,
+          positive_marks, negative_marks, language_mode, difficulty_level, exam_mode,
+          start_datetime, end_datetime, status, instructions, is_active,
+          results_published, admit_card_enabled, allow_reattempt, max_attempts,
+          require_gate_verification, created_at
+        ) VALUES (?, ?, ?, ?, 'PYQ Test', ?, ?, ?, ?, ?, ?, ?, ?, 33, ?, ?, ?, ?, 'Mixed', 'PYQ Practice', ?, ?, ?, ?, 1, 1, 1, 1, 0, 0, ?)`,
+        [
+          newExamId,
+          file.name,
+          `PYQ-${Date.now().toString().slice(-4)}`,
+          categoryName,
+          subExamName,
+          file.pyq_year || null,
+          file.exam_date || null,
+          file.shift || null,
+          file.tier || null,
+          resolvedDescription,
+          totalQ,
+          resolvedTotalMarks,
+          Number(file.duration_minutes) || 60,
+          Number(file.positive_marks) || 2,
+          Number(file.negative_marks ?? 0.5),
+          file.language_mode || 'bilingual',
+          file.start_datetime || now,
+          file.end_datetime || defaultEnd,
+          targetStatus,
+          '1. Attempt all questions within the given time.\n2. You can switch between English and Hindi anytime.',
+          now,
+        ]
+      );
+      items.forEach((it, idx) => {
+        dbRun('INSERT INTO exam_questions (id, exam_id, question_id, order_index) VALUES (?, ?, ?, ?)', [
+          makeId('eq'),
+          newExamId,
+          it.question_id,
+          idx,
+        ]);
+      });
+      dbRun(
+        'UPDATE question_files SET published_exam_id = ?, is_published_to_students = ?, publish_status = ?, updated_at = ? WHERE id = ?',
+        [newExamId, targetStatus === 'live' ? 1 : 0, targetStatus, now, fileId]
+      );
+      const createdExam = dbGet<any>('SELECT * FROM exams WHERE id = ?', [newExamId]);
+      return createdExam ? { ...createdExam, question_ids: items.map((it) => it.question_id) } : null;
+    }
+    return null;
+  }
+
+  dbRun(
+    `UPDATE exams SET
+      name = ?, exam_category = ?, exam_type = 'PYQ Test', sub_exam = ?,
+      pyq_year = ?, exam_date = ?, shift = ?, tier = ?,
+      description = ?, total_questions = ?, total_marks = ?, duration_minutes = ?,
+      positive_marks = ?, negative_marks = ?, language_mode = ?,
+      start_datetime = ?, end_datetime = ?, status = ?
+     WHERE id = ?`,
+    [
+      file.name,
+      categoryName,
+      subExamName,
+      file.pyq_year || null,
+      file.exam_date || null,
+      file.shift || null,
+      file.tier || null,
+      resolvedDescription,
+      totalQ,
+      resolvedTotalMarks,
+      Number(file.duration_minutes) || 60,
+      Number(file.positive_marks) || 2,
+      Number(file.negative_marks ?? 0.5),
+      file.language_mode || 'bilingual',
+      file.start_datetime || exam.start_datetime || now,
+      file.end_datetime || exam.end_datetime || defaultEnd,
+      targetStatus,
+      exam.id,
+    ]
+  );
+
+  dbRun('UPDATE question_files SET is_published_to_students = ?, publish_status = ? WHERE id = ?', [
+    targetStatus === 'live' ? 1 : 0,
+    targetStatus,
+    fileId,
+  ]);
+
+  dbRun('DELETE FROM exam_questions WHERE exam_id = ?', [exam.id]);
+  items.forEach((it, idx) => {
+    dbRun('INSERT INTO exam_questions (id, exam_id, question_id, order_index) VALUES (?, ?, ?, ?)', [
+      makeId('eq'),
+      exam.id,
+      it.question_id,
+      idx,
+    ]);
+  });
+
+  const updatedExam = dbGet<any>('SELECT * FROM exams WHERE id = ?', [exam.id]);
+  return updatedExam ? { ...updatedExam, question_ids: items.map((it) => it.question_id) } : null;
+}
+
+function autoOrganizeIntoVault(opts: {
+  questionIds: string[];
+  folderId?: string | null;
+  folderName?: string | null;
+  fileId?: string | null;
+  fileName?: string | null;
+  originalFilename?: string | null;
+  sourceType?: string | null;
+  sourceExam?: string | null;
+  sourceYear?: string | null;
+  examDate?: string | null;
+  shift?: string | null;
+  tier?: string | null;
+  languageMode?: string | null;
+  linkedExamId?: string | null;
+  totalMarks?: number | null;
+  publishStatus?: string | null;
+  startDatetime?: string | null;
+  endDatetime?: string | null;
+}): { folder: any; file: any; question_ids?: string[] } | null {
+  const uniqueIds = Array.from(new Set((opts.questionIds || []).filter(Boolean)));
+  if (uniqueIds.length === 0) return null;
+
+  const now = new Date().toISOString();
+  const hint = [
+    opts.folderName,
+    opts.sourceExam,
+    opts.fileName,
+    opts.originalFilename,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const folder = findOrCreateQuestionFolder({
+    folderId: opts.folderId,
+    folderName: opts.folderName,
+    hintText: hint,
+  });
+
+  const explicitPublishStatus =
+    opts.publishStatus && ['draft', 'scheduled', 'live'].includes(String(opts.publishStatus).toLowerCase())
+      ? (String(opts.publishStatus).toLowerCase() as 'draft' | 'scheduled' | 'live')
+      : null;
+  const explicitTotalMarks =
+    opts.totalMarks !== undefined && opts.totalMarks !== null && Number(opts.totalMarks) > 0
+      ? Number(opts.totalMarks)
+      : null;
+
+  let file: any = opts.fileId
+    ? dbGet<any>('SELECT * FROM question_files WHERE id = ?', [String(opts.fileId)])
+    : null;
+
+  if (!file) {
+    const cleanedOriginal = cleanUploadedFilename(opts.originalFilename);
+    const constructedFromMeta = [opts.sourceExam, opts.sourceYear, opts.examDate, opts.shift ? `(${opts.shift})` : '']
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    const resolvedFileName =
+      String(opts.fileName || '').trim() ||
+      constructedFromMeta ||
+      cleanedOriginal ||
+      `Question Set ${now.slice(0, 10)}`;
+
+    const linkedExam = opts.linkedExamId
+      ? dbGet<any>(
+          'SELECT id, status, duration_minutes, positive_marks, negative_marks, total_marks, start_datetime, end_datetime FROM exams WHERE id = ?',
+          [opts.linkedExamId]
+        )
+      : null;
+
+    const resolvedStatus: 'draft' | 'scheduled' | 'live' =
+      explicitPublishStatus ||
+      (linkedExam ? normalizeVaultPublishStatus(linkedExam.status, linkedExam.status === 'live') : 'draft');
+    const resolvedTotalMarks =
+      explicitTotalMarks ??
+      (linkedExam && Number(linkedExam.total_marks) > 0 ? Number(linkedExam.total_marks) : null);
+    const resolvedStart = opts.startDatetime || linkedExam?.start_datetime || null;
+    const resolvedEnd = opts.endDatetime || linkedExam?.end_datetime || null;
+
+    const fileId = makeId('qfile');
+    dbRun(
+      `INSERT INTO question_files (
+        id, folder_id, name, original_filename, source_type, exam_name, pyq_year, exam_date, shift, tier,
+        description, is_published_to_students, published_exam_id,
+        duration_minutes, positive_marks, negative_marks, total_marks, publish_status, start_datetime, end_datetime,
+        language_mode, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        fileId,
+        folder.id,
+        resolvedFileName.slice(0, 200),
+        opts.originalFilename || null,
+        opts.sourceType || 'official_pyq',
+        opts.sourceExam || folder.name,
+        opts.sourceYear || null,
+        opts.examDate || null,
+        opts.shift || null,
+        opts.tier || null,
+        `${resolvedFileName} (${uniqueIds.length} questions)`,
+        resolvedStatus === 'live' ? 1 : 0,
+        linkedExam?.id || null,
+        Number(linkedExam?.duration_minutes || folder.default_duration || Math.max(15, Math.min(180, uniqueIds.length))),
+        Number(linkedExam?.positive_marks || folder.default_pos_marks || 2),
+        Number(linkedExam?.negative_marks ?? folder.default_neg_marks ?? 0.5),
+        resolvedTotalMarks,
+        resolvedStatus,
+        resolvedStart,
+        resolvedEnd,
+        opts.languageMode || 'bilingual',
+        now,
+        now,
+      ]
+    );
+    file = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [fileId]);
+  } else {
+    const nextPublishStatus =
+      explicitPublishStatus || normalizeVaultPublishStatus(file.publish_status, file.is_published_to_students);
+    const nextTotalMarks = explicitTotalMarks !== null ? explicitTotalMarks : file.total_marks ?? null;
+    const nextStart = opts.startDatetime !== undefined ? opts.startDatetime : file.start_datetime ?? null;
+    const nextEnd = opts.endDatetime !== undefined ? opts.endDatetime : file.end_datetime ?? null;
+    const nextPublishedFlag = nextPublishStatus === 'live' ? 1 : 0;
+
+    dbRun(
+      `UPDATE question_files SET
+        total_marks = ?, publish_status = ?, is_published_to_students = ?,
+        start_datetime = ?, end_datetime = ?,
+        published_exam_id = COALESCE(published_exam_id, ?),
+        updated_at = ?
+       WHERE id = ?`,
+      [
+        nextTotalMarks,
+        nextPublishStatus,
+        nextPublishedFlag,
+        nextStart,
+        nextEnd,
+        opts.linkedExamId || null,
+        now,
+        file.id,
+      ]
+    );
+    file = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [file.id]);
+  }
+
+  const maxOrdRow = dbGet<{ m: number }>(
+    'SELECT COALESCE(MAX(order_index), -1) as m FROM question_file_items WHERE file_id = ?',
+    [file.id]
+  );
+  let nextOrd = (maxOrdRow?.m ?? -1) + 1;
+
+  for (const qId of uniqueIds) {
+    const exists = dbGet<{ id: string }>(
+      'SELECT id FROM question_file_items WHERE file_id = ? AND question_id = ?',
+      [file.id, qId]
+    );
+    if (!exists) {
+      dbRun(
+        'INSERT INTO question_file_items (id, file_id, question_id, order_index, created_at) VALUES (?, ?, ?, ?, ?)',
+        [makeId('qfi'), file.id, qId, nextOrd++, now]
+      );
+    }
+  }
+
+  dbRun('UPDATE question_files SET updated_at = ? WHERE id = ?', [now, file.id]);
+  const finalStatus = normalizeVaultPublishStatus(file.publish_status, file.is_published_to_students);
+  if (file.published_exam_id || finalStatus !== 'draft') {
+    syncPublishedExamForVaultFile(file.id);
+    file = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [file.id]);
+  }
+
+  const enriched = getEnrichedVaultFile(file.id) || { ...file, folder_name: folder.name };
+  const allFileQIds = getVaultFileQuestionIds(file.id);
+  return {
+    folder,
+    file: enriched,
+    question_ids: allFileQIds,
+  };
+}
+
+function ensureVaultFoldersAndBackfill() {
+  const now = new Date().toISOString();
+
+  // 1. Seed all primary Exam Categories (INSERT OR IGNORE keeps user customizations intact)
+  const categorySeeds = [
+    { id: 'fld_ssc', name: 'SSC', slug: 'ssc', description: 'SSC CGL, CHSL, MTS, CPO, GD, Selection Post, Steno, JE & Delhi Police', color: 'indigo', sort: 1 },
+    { id: 'fld_railway', name: 'Railway (RRB)', slug: 'railway-rrb', description: 'RRB NTPC, Group D, ALP, Technician, RPF & RRB JE previous year papers', color: 'blue', sort: 2 },
+    { id: 'fld_banking', name: 'Banking', slug: 'banking', description: 'IBPS PO/Clerk, SBI PO/Clerk, RRB Banking, RBI & LIC Insurance papers', color: 'emerald', sort: 3 },
+    { id: 'fld_upsc', name: 'UPSC', slug: 'upsc', description: 'UPSC CSE (IAS Prelims), CDS, NDA, CAPF & EPFO papers', color: 'amber', sort: 4 },
+    { id: 'fld_state', name: 'State Exams', slug: 'state-exams', description: 'BPSC, BSSC, UPPSC, UPSSSC PET, MPPSC & RPSC RAS papers', color: 'cyan', sort: 5 },
+    { id: 'fld_defence', name: 'Police & Defence', slug: 'police-defence', description: 'Bihar Police, UP Police, Agniveer, BSF, CRPF & CISF papers', color: 'rose', sort: 6 },
+    { id: 'fld_teaching', name: 'Teaching Exams', slug: 'teaching-exams', description: 'CTET, BPSC TRE, Bihar STET, UPTET, KVS & DSSSB papers', color: 'purple', sort: 7 },
+    { id: 'fld_engineering', name: 'Engineering & Technical', slug: 'engineering-technical', description: 'GATE, ISRO/BARC/DRDO & State AE/JE papers', color: 'slate', sort: 8 },
+    { id: 'fld_entrance', name: 'Entrance & Other Exams', slug: 'entrance-other-exams', description: 'CUET UG/PG, UGC NET/JRF & CLAT papers', color: 'indigo', sort: 9 },
+    { id: 'fld_general', name: 'General Uploads', slug: 'general-uploads', description: 'General uploaded question banks & mixed sets', color: 'slate', sort: 99 },
+  ];
+
+  for (const f of categorySeeds) {
+    dbRun(
+      `INSERT OR IGNORE INTO question_folders (id, name, slug, parent_id, folder_type, description, color, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, NULL, 'category', ?, ?, ?, ?, ?)`,
+      [f.id, f.name, f.slug, f.description, f.color, f.sort, now, now]
+    );
+  }
+  dbRun("UPDATE question_folders SET folder_type = 'category' WHERE parent_id IS NULL AND (folder_type IS NULL OR folder_type = '')");
+
+  // 2. Seed all competitive Sub-Exam Folders inside each Category (Testbook-style hierarchy)
+  const subExamSeeds: Array<{
+    id: string;
+    parentId: string;
+    name: string;
+    slug: string;
+    desc: string;
+    dur: number;
+    pos: number;
+    neg: number;
+    totQ: number;
+    sort: number;
+  }> = [
+    // SSC
+    { id: 'fld_ssc_cgl', parentId: 'fld_ssc', name: 'SSC CGL', slug: 'ssc-cgl', desc: 'Combined Graduate Level (Tier-I & Tier-II) Date & Shift-wise PYQs', dur: 60, pos: 2, neg: 0.5, totQ: 100, sort: 1 },
+    { id: 'fld_ssc_chsl', parentId: 'fld_ssc', name: 'SSC CHSL (10+2)', slug: 'ssc-chsl', desc: 'Combined Higher Secondary Level (LDC / DEO / JSA) Shift Papers', dur: 60, pos: 2, neg: 0.5, totQ: 100, sort: 2 },
+    { id: 'fld_ssc_mts', parentId: 'fld_ssc', name: 'SSC MTS & Havaldar', slug: 'ssc-mts', desc: 'Multi Tasking (Non-Technical) Staff & Havaldar CBT Papers', dur: 90, pos: 3, neg: 1, totQ: 90, sort: 3 },
+    { id: 'fld_ssc_cpo', parentId: 'fld_ssc', name: 'SSC CPO (SI)', slug: 'ssc-cpo', desc: 'Sub-Inspector in Delhi Police & CAPFs Paper I & II', dur: 120, pos: 1, neg: 0.25, totQ: 200, sort: 4 },
+    { id: 'fld_ssc_gd', parentId: 'fld_ssc', name: 'SSC GD Constable', slug: 'ssc-gd', desc: 'Constable (GD) in CAPFs, NIA, SSF & Rifleman Shift Papers', dur: 60, pos: 2, neg: 0.25, totQ: 80, sort: 5 },
+    { id: 'fld_ssc_selpost', parentId: 'fld_ssc', name: 'SSC Selection Post', slug: 'ssc-selection-post', desc: 'Phase X / XI / XII Matriculation, HS & Graduate Level PYQs', dur: 60, pos: 2, neg: 0.5, totQ: 100, sort: 6 },
+    { id: 'fld_ssc_steno', parentId: 'fld_ssc', name: 'SSC Stenographer', slug: 'ssc-stenographer', desc: 'Grade C & Grade D Computer Based Examination Papers', dur: 120, pos: 1, neg: 0.25, totQ: 200, sort: 7 },
+    { id: 'fld_ssc_dp', parentId: 'fld_ssc', name: 'SSC Delhi Police Constable', slug: 'ssc-delhi-police', desc: 'Delhi Police Constable Executive Male & Female Shift Papers', dur: 90, pos: 1, neg: 0.25, totQ: 100, sort: 8 },
+    { id: 'fld_ssc_je', parentId: 'fld_ssc', name: 'SSC JE', slug: 'ssc-je', desc: 'Junior Engineer (Civil, Mechanical, Electrical) Paper I & II', dur: 120, pos: 1, neg: 0.25, totQ: 200, sort: 9 },
+
+    // Railway (RRB)
+    { id: 'fld_rrb_ntpc', parentId: 'fld_railway', name: 'RRB NTPC', slug: 'rrb-ntpc', desc: 'Non-Technical Popular Categories (CBT-1 & CBT-2) Shift Papers', dur: 90, pos: 1, neg: 0.33, totQ: 100, sort: 1 },
+    { id: 'fld_rrb_group_d', parentId: 'fld_railway', name: 'RRB Group D (Level 1)', slug: 'rrb-group-d', desc: 'Railway Level-1 Track Maintainer & Technical CBT Papers', dur: 90, pos: 1, neg: 0.33, totQ: 100, sort: 2 },
+    { id: 'fld_rrb_alp', parentId: 'fld_railway', name: 'RRB ALP', slug: 'rrb-alp', desc: 'Assistant Loco Pilot (CBT-1 & CBT-2) Official Papers', dur: 60, pos: 1, neg: 0.33, totQ: 75, sort: 3 },
+    { id: 'fld_rrb_tech', parentId: 'fld_railway', name: 'RRB Technician', slug: 'rrb-technician', desc: 'Technician Grade I Signal & Grade III CBT Papers', dur: 90, pos: 1, neg: 0.33, totQ: 100, sort: 4 },
+    { id: 'fld_rrb_rpf_const', parentId: 'fld_railway', name: 'RPF Constable', slug: 'rpf-constable', desc: 'Railway Protection Force Constable CBT Papers', dur: 90, pos: 1, neg: 0.33, totQ: 120, sort: 5 },
+    { id: 'fld_rrb_rpf_si', parentId: 'fld_railway', name: 'RPF SI', slug: 'rpf-si', desc: 'Railway Protection Force Sub-Inspector CBT Papers', dur: 90, pos: 1, neg: 0.33, totQ: 120, sort: 6 },
+    { id: 'fld_rrb_je', parentId: 'fld_railway', name: 'RRB JE', slug: 'rrb-je', desc: 'Railway Junior Engineer CBT-1 & CBT-2 Papers', dur: 90, pos: 1, neg: 0.33, totQ: 100, sort: 7 },
+
+    // Banking
+    { id: 'fld_bank_ibps_po', parentId: 'fld_banking', name: 'IBPS PO', slug: 'ibps-po', desc: 'IBPS Probationary Officer Prelims & Mains PYQs', dur: 60, pos: 1, neg: 0.25, totQ: 100, sort: 1 },
+    { id: 'fld_bank_ibps_clerk', parentId: 'fld_banking', name: 'IBPS Clerk', slug: 'ibps-clerk', desc: 'IBPS Clerical Cadre Prelims & Mains Shift Papers', dur: 60, pos: 1, neg: 0.25, totQ: 100, sort: 2 },
+    { id: 'fld_bank_rrb_po', parentId: 'fld_banking', name: 'IBPS RRB PO (Officer Scale I)', slug: 'ibps-rrb-po', desc: 'Regional Rural Bank Officer Scale-I Prelims & Mains', dur: 45, pos: 1, neg: 0.25, totQ: 80, sort: 3 },
+    { id: 'fld_bank_rrb_clerk', parentId: 'fld_banking', name: 'IBPS RRB Clerk (Office Asst)', slug: 'ibps-rrb-clerk', desc: 'Regional Rural Bank Office Assistant Multipurpose PYQs', dur: 45, pos: 1, neg: 0.25, totQ: 80, sort: 4 },
+    { id: 'fld_bank_sbi_po', parentId: 'fld_banking', name: 'SBI PO', slug: 'sbi-po', desc: 'State Bank of India Probationary Officer Papers', dur: 60, pos: 1, neg: 0.25, totQ: 100, sort: 5 },
+    { id: 'fld_bank_sbi_clerk', parentId: 'fld_banking', name: 'SBI Clerk (JA)', slug: 'sbi-clerk', desc: 'State Bank of India Junior Associate Prelims & Mains', dur: 60, pos: 1, neg: 0.25, totQ: 100, sort: 6 },
+    { id: 'fld_bank_rbi_b', parentId: 'fld_banking', name: 'RBI Grade B', slug: 'rbi-grade-b', desc: 'Reserve Bank of India Grade B Officer Phase I & II', dur: 120, pos: 1, neg: 0.25, totQ: 200, sort: 7 },
+    { id: 'fld_bank_rbi_asst', parentId: 'fld_banking', name: 'RBI Assistant', slug: 'rbi-assistant', desc: 'RBI Assistant Prelims & Mains Previous Papers', dur: 60, pos: 1, neg: 0.25, totQ: 100, sort: 8 },
+    { id: 'fld_bank_lic', parentId: 'fld_banking', name: 'LIC AAO / ADO', slug: 'lic-aao-ado', desc: 'LIC Assistant Administrative & Apprentice Development Officer', dur: 60, pos: 1, neg: 0.25, totQ: 100, sort: 9 },
+
+    // UPSC
+    { id: 'fld_upsc_cse', parentId: 'fld_upsc', name: 'UPSC CSE (IAS Prelims)', slug: 'upsc-cse', desc: 'Civil Services Prelims GS Paper-I & CSAT Year-wise Papers', dur: 120, pos: 2, neg: 0.66, totQ: 100, sort: 1 },
+    { id: 'fld_upsc_cds', parentId: 'fld_upsc', name: 'UPSC CDS', slug: 'upsc-cds', desc: 'Combined Defence Services (English, GK & Elementary Maths)', dur: 120, pos: 1, neg: 0.33, totQ: 100, sort: 2 },
+    { id: 'fld_upsc_nda', parentId: 'fld_upsc', name: 'UPSC NDA', slug: 'upsc-nda', desc: 'National Defence Academy Maths & GAT Year-wise Papers', dur: 150, pos: 2.5, neg: 0.83, totQ: 120, sort: 3 },
+    { id: 'fld_upsc_capf', parentId: 'fld_upsc', name: 'UPSC CAPF (AC)', slug: 'upsc-capf', desc: 'Central Armed Police Forces Assistant Commandant Paper I', dur: 120, pos: 2, neg: 0.66, totQ: 125, sort: 4 },
+    { id: 'fld_upsc_epfo', parentId: 'fld_upsc', name: 'UPSC EPFO / APFC', slug: 'upsc-epfo', desc: 'Enforcement Officer & APFC Recruitment Test Papers', dur: 120, pos: 2.5, neg: 0.83, totQ: 120, sort: 5 },
+
+    // State Exams
+    { id: 'fld_state_bpsc', parentId: 'fld_state', name: 'BPSC CCE', slug: 'bpsc-cce', desc: 'Bihar Public Service Commission Combined Competitive Prelims', dur: 120, pos: 1, neg: 0.33, totQ: 150, sort: 1 },
+    { id: 'fld_state_bssc', parentId: 'fld_state', name: 'BSSC Inter Level & CGL', slug: 'bssc-cgl', desc: 'Bihar Staff Selection Commission Inter Level & Sachivalaya Sahayak', dur: 135, pos: 4, neg: 1, totQ: 150, sort: 2 },
+    { id: 'fld_state_uppsc', parentId: 'fld_state', name: 'UPPSC PCS', slug: 'uppsc-pcs', desc: 'Uttar Pradesh PCS Prelims GS-I & CSAT Papers', dur: 120, pos: 1.33, neg: 0.44, totQ: 150, sort: 3 },
+    { id: 'fld_state_upsssc_pet', parentId: 'fld_state', name: 'UPSSSC PET', slug: 'upsssc-pet', desc: 'UP Preliminary Eligibility Test Date & Shift Papers', dur: 120, pos: 1, neg: 0.25, totQ: 100, sort: 4 },
+    { id: 'fld_state_mppsc', parentId: 'fld_state', name: 'MPPSC Prelims', slug: 'mppsc-prelims', desc: 'Madhya Pradesh State Service Prelims Papers', dur: 120, pos: 2, neg: 0, totQ: 100, sort: 5 },
+    { id: 'fld_state_ras', parentId: 'fld_state', name: 'RPSC RAS', slug: 'rpsc-ras', desc: 'Rajasthan Administrative Service Prelims PYQs', dur: 180, pos: 1.33, neg: 0.44, totQ: 150, sort: 6 },
+
+    // Police & Defence
+    { id: 'fld_def_bihar_const', parentId: 'fld_defence', name: 'Bihar Police Constable', slug: 'bihar-police-constable', desc: 'CSBC Bihar Police Constable Sipahi Bharti Papers', dur: 120, pos: 1, neg: 0, totQ: 100, sort: 1 },
+    { id: 'fld_def_bihar_si', parentId: 'fld_defence', name: 'Bihar Police SI (Daroga)', slug: 'bihar-police-si', desc: 'BPSSC Sub-Inspector Prelims & Mains Shift Papers', dur: 120, pos: 2, neg: 0.2, totQ: 100, sort: 2 },
+    { id: 'fld_def_up_const', parentId: 'fld_defence', name: 'UP Police Constable', slug: 'up-police-constable', desc: 'UPPBPB Constable Date & Shift-wise Question Papers', dur: 120, pos: 2, neg: 0.5, totQ: 150, sort: 3 },
+    { id: 'fld_def_up_si', parentId: 'fld_defence', name: 'UP Police SI', slug: 'up-police-si', desc: 'Uttar Pradesh Sub-Inspector Online CBT Papers', dur: 120, pos: 2.5, neg: 0, totQ: 160, sort: 4 },
+    { id: 'fld_def_agniveer', parentId: 'fld_defence', name: 'Agniveer (Army / Navy / AF)', slug: 'agniveer-defence', desc: 'Indian Army GD/Clerk, Navy SSR/MR & Airforce X/Y Group Papers', dur: 60, pos: 2, neg: 0.5, totQ: 50, sort: 5 },
+    { id: 'fld_def_paramilitary', parentId: 'fld_defence', name: 'BSF / CRPF / CISF Constable', slug: 'bsf-crpf-cisf', desc: 'Paramilitary Tradesman & Head Constable Ministerial Papers', dur: 90, pos: 1, neg: 0.25, totQ: 100, sort: 6 },
+
+    // Teaching
+    { id: 'fld_teach_ctet', parentId: 'fld_teaching', name: 'CTET (Paper I & II)', slug: 'ctet', desc: 'Central Teacher Eligibility Test Date & Shift-wise Papers', dur: 150, pos: 1, neg: 0, totQ: 150, sort: 1 },
+    { id: 'fld_teach_bpsctre', parentId: 'fld_teaching', name: 'BPSC TRE (PRT / TGT / PGT)', slug: 'bpsc-tre', desc: 'Bihar School Teacher Recruitment Exam 1.0 / 2.0 / 3.0 Papers', dur: 150, pos: 1, neg: 0, totQ: 150, sort: 2 },
+    { id: 'fld_teach_bstet', parentId: 'fld_teaching', name: 'Bihar STET', slug: 'bihar-stet', desc: 'BSEB Secondary Teacher Eligibility Test Paper I & II', dur: 150, pos: 1, neg: 0, totQ: 150, sort: 3 },
+    { id: 'fld_teach_uptet', parentId: 'fld_teaching', name: 'UPTET', slug: 'uptet', desc: 'Uttar Pradesh Teacher Eligibility Test Primary & Junior', dur: 150, pos: 1, neg: 0, totQ: 150, sort: 4 },
+    { id: 'fld_teach_kvs', parentId: 'fld_teaching', name: 'KVS (PRT / TGT / PGT)', slug: 'kvs', desc: 'Kendriya Vidyalaya Sangathan CBT Question Papers', dur: 180, pos: 1, neg: 0, totQ: 180, sort: 5 },
+    { id: 'fld_teach_dsssb', parentId: 'fld_teaching', name: 'DSSSB', slug: 'dsssb', desc: 'Delhi Subordinate Services Selection Board PRT/TGT/LDC Papers', dur: 120, pos: 1, neg: 0.25, totQ: 200, sort: 6 },
+
+    // Engineering
+    { id: 'fld_eng_gate', parentId: 'fld_engineering', name: 'GATE', slug: 'gate', desc: 'Graduate Aptitude Test in Engineering Branch-wise PYQs', dur: 180, pos: 2, neg: 0.66, totQ: 65, sort: 1 },
+    { id: 'fld_eng_isro', parentId: 'fld_engineering', name: 'ISRO / BARC / DRDO', slug: 'isro-barc-drdo', desc: 'Technical Scientist / STA-B Recruitment Papers', dur: 90, pos: 3, neg: 1, totQ: 80, sort: 2 },
+    { id: 'fld_eng_aeje', parentId: 'fld_engineering', name: 'State AE / JE', slug: 'state-ae-je', desc: 'State Assistant & Junior Engineer Technical PYQs', dur: 120, pos: 1, neg: 0.25, totQ: 100, sort: 3 },
+
+    // Entrance
+    { id: 'fld_ent_cuet_ug', parentId: 'fld_entrance', name: 'CUET UG', slug: 'cuet-ug', desc: 'Common University Entrance Test Domain, GT & Language Papers', dur: 60, pos: 5, neg: 1, totQ: 50, sort: 1 },
+    { id: 'fld_ent_cuet_pg', parentId: 'fld_entrance', name: 'CUET PG', slug: 'cuet-pg', desc: 'Postgraduate University Entrance Subject Papers', dur: 105, pos: 4, neg: 1, totQ: 75, sort: 2 },
+    { id: 'fld_ent_ugc_net', parentId: 'fld_entrance', name: 'UGC NET / JRF', slug: 'ugc-net-jrf', desc: 'NTA UGC NET Paper I & Subject-wise Shift Papers', dur: 180, pos: 2, neg: 0, totQ: 150, sort: 3 },
+    { id: 'fld_ent_clat', parentId: 'fld_entrance', name: 'CLAT', slug: 'clat', desc: 'Common Law Admission Test Passage & Legal Reasoning Papers', dur: 120, pos: 1, neg: 0.25, totQ: 120, sort: 4 },
+  ];
+
+  for (const sub of subExamSeeds) {
+    dbRun(
+      `INSERT OR IGNORE INTO question_folders (
+        id, name, slug, parent_id, folder_type, description, color, sort_order,
+        default_duration, default_pos_marks, default_neg_marks, default_total_q, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'exam', ?, 'blue', ?, ?, ?, ?, ?, ?, ?)`,
+      [sub.id, sub.name, sub.slug, sub.parentId, sub.desc, sub.sort, sub.dur, sub.pos, sub.neg, sub.totQ, now, now]
+    );
+  }
+
+  const fileCount = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM question_files')?.c || 0;
+  if (fileCount === 0) {
+    const existingQs = dbAll<any>('SELECT id, exam_category, source_exam, pyq_year, source_year, source_type, language_mode FROM questions ORDER BY created_at ASC');
+    if (existingQs.length > 0) {
+      const grouped = new Map<string, { folderName: string; fileName: string; examName: string; year: string; sourceType: string; ids: string[] }>();
+      for (const q of existingQs) {
+        const examLabel = String(q.exam_category || q.source_exam || '').trim();
+        const yr = String(q.pyq_year || q.source_year || '').trim();
+        const folderName = detectCategoryFolderName(examLabel);
+        const fileName = examLabel ? `${examLabel}${yr ? ` ${yr}` : ''}` : 'Imported Question Bank';
+        const key = `${folderName}::${fileName}`;
+        if (!grouped.has(key)) {
+          grouped.set(key, {
+            folderName,
+            fileName,
+            examName: examLabel || folderName,
+            year: yr,
+            sourceType: q.source_type || 'official_pyq',
+            ids: [],
+          });
+        }
+        grouped.get(key)!.ids.push(q.id);
+      }
+      for (const g of grouped.values()) {
+        autoOrganizeIntoVault({
+          questionIds: g.ids,
+          fileName: g.fileName,
+          sourceType: g.sourceType,
+          sourceExam: g.examName,
+          sourceYear: g.year || null,
+        });
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Auth & Request Middleware
 // ---------------------------------------------------------------------------
 interface AuthedRequest extends Request {
   auth?: AuthPayload;
+}
+
+function isApprovedAdminEmail(email: string | undefined | null): boolean {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return false;
+  if (ADMIN_EMAILS.has(clean)) return true;
+  const approved = dbGet<any>(
+    'SELECT id FROM approved_admin_emails WHERE LOWER(email) = LOWER(?) AND is_active = 1',
+    [clean]
+  );
+  return Boolean(approved);
 }
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -1024,7 +1928,7 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
           payload = {
             id: dbUser.id,
             email: dbUser.email,
-            role: ADMIN_EMAILS.has(String(dbUser.email).toLowerCase()) || dbUser.role === 'admin' ? 'admin' : 'student',
+            role: isApprovedAdminEmail(dbUser.email) ? 'admin' : 'student',
             name: dbUser.name,
             exp: Date.now() + 3600 * 1000,
           };
@@ -1045,8 +1949,10 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
 
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
   void requireAuth(req, res, () => {
-    if (req.auth?.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator privileges required.' });
+    if (req.auth?.role !== 'admin' || !isApprovedAdminEmail(req.auth?.email)) {
+      res.status(403).json({
+        error: 'Administrator privileges required. Your email must be approved in Admin Panel -> Admin Access Control.',
+      });
       return;
     }
     next();
@@ -1054,15 +1960,341 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
 }
 
 // ---------------------------------------------------------------------------
-// Mailer Helper
+// Multi-Email OTP Sender Pool & Failover Helpers
 // ---------------------------------------------------------------------------
+function getTodayIstDateStr(): string {
+  // Use IST (UTC+5:30) so daily ~500 Gmail limits reset cleanly overnight
+  return new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function normalizeAppPassword(raw: unknown): string {
+  return String(raw || '').replace(/\s+/g, '').trim();
+}
+
+function seedEmailSendersPool() {
+  const today = getTodayIstDateStr();
+  const now = new Date().toISOString();
+  const defaultHost = getSetting('smtp_host', '') || process.env.SMTP_HOST || 'smtp.gmail.com';
+  const defaultPort = parseInt(getSetting('smtp_port', '') || process.env.SMTP_PORT || '587', 10) || 587;
+
+  const candidates: Array<{
+    email: string;
+    app_password: string;
+    label?: string;
+    smtp_host?: string;
+    smtp_port?: number;
+    daily_limit?: number;
+    is_primary?: boolean;
+    fromSecrets?: boolean;
+  }> = [];
+
+  // 1. Optional JSON pool from Secrets: SMTP_SENDERS_JSON='[{"email":"a@gmail.com","app_password":"..."}]'
+  const rawJson = process.env.SMTP_SENDERS_JSON;
+  if (rawJson && rawJson.trim()) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const email = String(item?.email || item?.user || '').trim().toLowerCase();
+          const pass = normalizeAppPassword(item?.app_password || item?.appPassword || item?.pass);
+          if (email && pass) {
+            candidates.push({
+              email,
+              app_password: pass,
+              label: item?.label ? String(item.label).trim() : undefined,
+              smtp_host: item?.smtp_host ? String(item.smtp_host).trim() : defaultHost,
+              smtp_port: Number(item?.smtp_port) || defaultPort,
+              daily_limit: Math.min(2000, Math.max(10, Number(item?.daily_limit) || 480)),
+              is_primary: Boolean(item?.is_primary),
+              fromSecrets: true,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[Mailer Seed] Invalid SMTP_SENDERS_JSON format:', err);
+    }
+  }
+
+  // 2. Numbered env secrets (SMTP_USER + SMTP_PASS, SMTP_USER_2 + SMTP_PASS_2, etc.)
+  const secretPairs: Array<[string | undefined, string | undefined, string, boolean]> = [
+    [process.env.SMTP_USER, process.env.SMTP_PASS, 'Primary Sender', true],
+    [process.env.SMTP_USER_2, process.env.SMTP_PASS_2, 'Backup Sender 2', false],
+    [process.env.SMTP_USER_3, process.env.SMTP_PASS_3, 'Backup Sender 3', false],
+    [process.env.SMTP_USER_4, process.env.SMTP_PASS_4, 'Backup Sender 4', false],
+  ];
+  for (const [u, p, label, isPri] of secretPairs) {
+    const email = String(u || '').trim().toLowerCase();
+    const pass = normalizeAppPassword(p);
+    if (email && pass && !candidates.some((c) => c.email === email)) {
+      candidates.push({
+        email,
+        app_password: pass,
+        label,
+        smtp_host: defaultHost,
+        smtp_port: defaultPort,
+        daily_limit: 480,
+        is_primary: isPri,
+        fromSecrets: true,
+      });
+    }
+  }
+
+  // 3. Fallback to DB settings if not already provided by Secrets
+  const dbSmtpUser = String(getSetting('smtp_user', '')).trim().toLowerCase();
+  const dbSmtpPass = normalizeAppPassword(getSetting('smtp_pass', ''));
+  if (dbSmtpUser && dbSmtpPass && !candidates.some((c) => c.email === dbSmtpUser)) {
+    candidates.push({
+      email: dbSmtpUser,
+      app_password: dbSmtpPass,
+      label: 'Primary Sender',
+      smtp_host: defaultHost,
+      smtp_port: defaultPort,
+      daily_limit: 480,
+      is_primary: true,
+      fromSecrets: false,
+    });
+  }
+
+  let mutated = false;
+  const hasAnyPrimary = Boolean(dbGet('SELECT id FROM email_senders WHERE is_primary = 1'));
+  candidates.forEach((c, idx) => {
+    const existing = dbGet<any>('SELECT * FROM email_senders WHERE LOWER(email) = LOWER(?)', [c.email]);
+    if (!existing) {
+      const makePrimary = !hasAnyPrimary && (c.is_primary || idx === 0) ? 1 : 0;
+      dbRun(
+        `INSERT INTO email_senders
+         (id, label, email, app_password, smtp_host, smtp_port, daily_limit, sent_today, last_sent_date, is_primary, is_enabled, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, 'active', ?, ?)`,
+        [
+          makeId('snd'),
+          c.label || (makePrimary ? 'Primary Sender' : 'Backup Sender'),
+          c.email,
+          c.app_password,
+          c.smtp_host || defaultHost,
+          c.smtp_port || defaultPort,
+          c.daily_limit || 480,
+          today,
+          makePrimary,
+          now,
+          now,
+        ]
+      );
+      if (makePrimary) {
+        setSetting('smtp_user', c.email);
+        setSetting('smtp_pass', c.app_password);
+      }
+      mutated = true;
+    } else if (c.fromSecrets && c.app_password) {
+      // Secrets always heal stale/broken DB passwords or auth_error rows on server boot
+      if (
+        normalizeAppPassword(existing.app_password) !== c.app_password ||
+        existing.status === 'auth_error'
+      ) {
+        dbRun(
+          `UPDATE email_senders
+           SET app_password = ?, smtp_host = ?, smtp_port = ?, is_enabled = 1, status = 'active', last_error = NULL, updated_at = ?
+           WHERE id = ?`,
+          [c.app_password, c.smtp_host || defaultHost, c.smtp_port || defaultPort, now, existing.id]
+        );
+        if (existing.is_primary || c.is_primary) {
+          setSetting('smtp_user', c.email);
+          setSetting('smtp_pass', c.app_password);
+        }
+        mutated = true;
+      }
+    } else if (!normalizeAppPassword(existing.app_password) && c.app_password) {
+      dbRun(
+        `UPDATE email_senders SET app_password = ?, status = 'active', last_error = NULL, updated_at = ? WHERE id = ?`,
+        [c.app_password, now, existing.id]
+      );
+      mutated = true;
+    }
+  });
+  if (mutated) {
+    persistDbImmediate();
+  }
+}
+
+function refreshEmailSenderDailyQuotas() {
+  const today = getTodayIstDateStr();
+  dbRun(
+    `UPDATE email_senders
+     SET sent_today = 0,
+         last_sent_date = ?,
+         status = CASE WHEN status = 'limit_reached' THEN 'active' ELSE status END,
+         last_error = CASE WHEN status = 'limit_reached' THEN NULL ELSE last_error END
+     WHERE last_sent_date IS NULL OR last_sent_date != ?`,
+    [today, today]
+  );
+}
+
+function getOrderedCandidateSenders(): any[] {
+  refreshEmailSenderDailyQuotas();
+  return dbAll<any>(
+    `SELECT * FROM email_senders
+     WHERE is_enabled = 1
+       AND status = 'active'
+       AND COALESCE(sent_today, 0) < COALESCE(daily_limit, 480)
+       AND LENGTH(TRIM(app_password)) > 0
+     ORDER BY is_primary DESC, COALESCE(sent_today, 0) ASC, created_at ASC`
+  );
+}
+
+function sanitizeEmailSenderRow(row: any) {
+  const dailyLimit = Number(row.daily_limit) || 480;
+  const sentToday = Number(row.sent_today) || 0;
+  return {
+    id: row.id,
+    label: row.label || '',
+    email: row.email,
+    smtp_host: row.smtp_host || 'smtp.gmail.com',
+    smtp_port: Number(row.smtp_port) || 587,
+    daily_limit: dailyLimit,
+    sent_today: sentToday,
+    remaining_today: Math.max(0, dailyLimit - sentToday),
+    last_sent_date: row.last_sent_date || getTodayIstDateStr(),
+    is_primary: Boolean(row.is_primary),
+    is_enabled: Boolean(row.is_enabled),
+    status: row.status || 'active',
+    last_error: row.last_error || null,
+    has_password: Boolean(normalizeAppPassword(row.app_password)),
+    created_at: row.created_at,
+    updated_at: row.updated_at || row.created_at,
+  };
+}
+
+function classifySmtpError(err: any): { kind: 'limit_reached' | 'auth_error' | 'transient'; message: string } {
+  const raw = String(err?.response || err?.message || err || 'SMTP delivery failed');
+  if (/550[\s.-]*5\.4\.5|421[\s.-]*4\.7\.0|daily user sending quota|daily sending limit|sending quota|exceeded|too many/i.test(raw)) {
+    return {
+      kind: 'limit_reached',
+      message: 'Gmail daily 500 email sending limit reached for today.',
+    };
+  }
+  if (/535|534|Username and Password not accepted|Invalid login|authentication failed|Application-specific password/i.test(raw)) {
+    return {
+      kind: 'auth_error',
+      message: 'Invalid 16-digit Gmail App Password or 2-Step Verification missing.',
+    };
+  }
+  return {
+    kind: 'transient',
+    message: raw.slice(0, 220),
+  };
+}
+
+async function verifySmtpTransporter(params: {
+  host: string;
+  port: number;
+  email: string;
+  pass: string;
+}): Promise<{ ok: true } | { ok: false; kind: 'auth_error' | 'transient'; message: string }> {
+  try {
+    const transporter = nodemailer.createTransport({
+      host: params.host || 'smtp.gmail.com',
+      port: Number(params.port) || 587,
+      secure: Number(params.port) === 465,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 12000,
+      auth: { user: params.email, pass: params.pass },
+    });
+    await transporter.verify();
+    return { ok: true };
+  } catch (err: any) {
+    const classified = classifySmtpError(err);
+    if (classified.kind === 'auth_error') {
+      return {
+        ok: false,
+        kind: 'auth_error',
+        message:
+          'Gmail ne is password ko reject kar diya (Invalid Login). Normal Gmail password nahi chalega — Google Account -> Security -> 2-Step Verification ON karke 16-letter "App Password" banayein aur wahi dalein.',
+      };
+    }
+    return {
+      ok: false,
+      kind: 'transient',
+      message: `SMTP connection verify nahi ho paya (${classified.message}). Host/Port aur App Password check karke dubara try karein.`,
+    };
+  }
+}
+
+async function sendViaSingleSmtpSender(
+  sender: any,
+  params: { to: string; subject: string; html: string }
+): Promise<{ sent: boolean; kind?: 'limit_reached' | 'auth_error' | 'transient'; message: string }> {
+  const host = sender.smtp_host || 'smtp.gmail.com';
+  const port = Number(sender.smtp_port) || 587;
+  const pass = normalizeAppPassword(sender.app_password);
+  const today = getTodayIstDateStr();
+  const now = new Date().toISOString();
+
+  try {
+    const transporter = nodemailer.createTransport({
+      host,
+      port,
+      secure: port === 465,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
+      auth: { user: sender.email, pass },
+    });
+    await transporter.sendMail({
+      from: `"Begusarai Digital Center • Pariksha CBT" <${sender.email}>`,
+      to: params.to,
+      subject: params.subject,
+      html: params.html,
+    });
+
+    const newSentCount = (Number(sender.sent_today) || 0) + 1;
+    const limit = Number(sender.daily_limit) || 480;
+    const nextStatus = newSentCount >= limit ? 'limit_reached' : 'active';
+    dbRun(
+      `UPDATE email_senders
+       SET sent_today = ?, last_sent_date = ?, status = ?, last_error = NULL, updated_at = ?
+       WHERE id = ?`,
+      [newSentCount, today, nextStatus, now, sender.id]
+    );
+    persistDbImmediate();
+    return {
+      sent: true,
+      message: `Live email delivered to ${params.to} via Gmail SMTP (${sender.email}).`,
+    };
+  } catch (smtpErr: any) {
+    const classified = classifySmtpError(smtpErr);
+    console.error(`[SMTP Dispatch Error - ${sender.email}]`, classified.kind, classified.message);
+    if (classified.kind === 'limit_reached') {
+      const limit = Number(sender.daily_limit) || 480;
+      dbRun(
+        `UPDATE email_senders
+         SET status = 'limit_reached', sent_today = ?, last_sent_date = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`,
+        [Math.max(Number(sender.sent_today) || 0, limit), today, classified.message, now, sender.id]
+      );
+    } else if (classified.kind === 'auth_error') {
+      dbRun(
+        `UPDATE email_senders SET status = 'auth_error', last_error = ?, updated_at = ? WHERE id = ?`,
+        [classified.message, now, sender.id]
+      );
+    } else {
+      dbRun(
+        `UPDATE email_senders SET last_error = ?, updated_at = ? WHERE id = ?`,
+        [classified.message, now, sender.id]
+      );
+    }
+    persistDbImmediate();
+    return { sent: false, kind: classified.kind, message: classified.message };
+  }
+}
+
 async function dispatchEmail(params: {
   to: string;
   subject: string;
   html: string;
   googleToken?: string;
-}): Promise<{ sent: boolean; method: string; message: string }> {
-  // 1. Try Google Workspace OAuth Gmail API if token passed
+}): Promise<{ sent: boolean; method: string; message: string; senderEmail?: string }> {
+  // 1. Try Google Workspace OAuth Gmail API if explicitly passed
   if (params.googleToken && params.googleToken.startsWith('ya29.')) {
     try {
       const encodedSubject = `=?utf-8?B?${Buffer.from(params.subject, 'utf-8').toString('base64')}?=`;
@@ -1096,29 +2328,87 @@ async function dispatchEmail(params: {
     }
   }
 
-  // 2. Try configured SMTP nodemailer
-  const smtpHost = getSetting('smtp_host', 'smtp.gmail.com');
-  const smtpPort = parseInt(getSetting('smtp_port', '587'), 10) || 587;
-  const smtpUser = getSetting('smtp_user', '');
-  const smtpPass = getSetting('smtp_pass', '');
+  // 2. Try Multi-Email SMTP Pool with automatic 500-limit & error failover
+  const poolSenders = getOrderedCandidateSenders();
+  let hadLimitReached = false;
+  let hadAuthError = false;
+  let lastErrorMsg = '';
 
-  if (smtpUser && smtpPass) {
-    const transporter = nodemailer.createTransport({
-      host: smtpHost,
-      port: smtpPort,
-      secure: smtpPort === 465,
-      auth: { user: smtpUser, pass: smtpPass },
-    });
-    await transporter.sendMail({
-      from: `"Begusarai Digital Center • Pariksha CBT" <${smtpUser}>`,
-      to: params.to,
-      subject: params.subject,
-      html: params.html,
-    });
+  for (const sender of poolSenders) {
+    const attempt = await sendViaSingleSmtpSender(sender, params);
+    if (attempt.sent) {
+      return {
+        sent: true,
+        method: 'smtp',
+        senderEmail: sender.email,
+        message: attempt.message,
+      };
+    }
+    if (attempt.kind === 'limit_reached') hadLimitReached = true;
+    if (attempt.kind === 'auth_error') hadAuthError = true;
+    lastErrorMsg = attempt.message;
+  }
+
+  // 3. Fallback to legacy single settings / process.env if not already in email_senders
+  const smtpHost = getSetting('smtp_host', '') || process.env.SMTP_HOST || 'smtp.gmail.com';
+  const smtpPort = parseInt(getSetting('smtp_port', '') || process.env.SMTP_PORT || '587', 10) || 587;
+  const smtpUser = (getSetting('smtp_user', '') || process.env.SMTP_USER || '').trim().toLowerCase();
+  const smtpPass = normalizeAppPassword(getSetting('smtp_pass', '') || process.env.SMTP_PASS || '');
+
+  if (smtpUser && smtpPass && !poolSenders.some((s) => String(s.email).toLowerCase() === smtpUser)) {
+    const existingRow = dbGet<any>('SELECT * FROM email_senders WHERE LOWER(email) = LOWER(?)', [smtpUser]);
+    if (!existingRow) {
+      try {
+        const transporter = nodemailer.createTransport({
+          host: smtpHost,
+          port: smtpPort,
+          secure: smtpPort === 465,
+          connectionTimeout: 10000,
+          greetingTimeout: 10000,
+          socketTimeout: 15000,
+          auth: { user: smtpUser, pass: smtpPass },
+        });
+        await transporter.sendMail({
+          from: `"Begusarai Digital Center • Pariksha CBT" <${smtpUser}>`,
+          to: params.to,
+          subject: params.subject,
+          html: params.html,
+        });
+        return {
+          sent: true,
+          method: 'smtp',
+          senderEmail: smtpUser,
+          message: `Live email delivered to ${params.to} via Gmail SMTP (${smtpUser}).`,
+        };
+      } catch (smtpErr: any) {
+        const classified = classifySmtpError(smtpErr);
+        if (classified.kind === 'limit_reached') hadLimitReached = true;
+        if (classified.kind === 'auth_error') hadAuthError = true;
+        lastErrorMsg = classified.message;
+      }
+    }
+  }
+
+  const allSendersCount = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM email_senders')?.c || 0;
+  const limitReachedCount =
+    dbGet<{ c: number }>("SELECT COUNT(*) as c FROM email_senders WHERE is_enabled = 1 AND (status = 'limit_reached' OR COALESCE(sent_today, 0) >= COALESCE(daily_limit, 480))")?.c || 0;
+
+  if (allSendersCount > 0 && (hadLimitReached || limitReachedCount === allSendersCount)) {
     return {
-      sent: true,
-      method: 'smtp',
-      message: `Live email delivered to ${params.to} via Gmail SMTP (${smtpUser}).`,
+      sent: false,
+      method: 'limit_reached',
+      message:
+        'Saved Gmail account(s) ki aaj ki daily OTP limit (~500/day) poori ho chuki hai. Admin Panel -> Gmail Mailer mein ek aur backup Gmail add karein ya kal limit reset hone ka wait karein.',
+    };
+  }
+
+  if (hadAuthError || lastErrorMsg) {
+    return {
+      sent: false,
+      method: 'smtp_error',
+      message:
+        lastErrorMsg ||
+        'Gmail SMTP authentication/delivery failed. Please verify the 16-digit Gmail App Password in Admin Panel -> Gmail Mailer.',
     };
   }
 
@@ -1794,50 +3084,36 @@ async function createApp() {
       return;
     }
     try {
-      const safeUrl = await assertSafeExternalUrl(rawUrl);
-      const upstream = await fetch(safeUrl.toString(), {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; ParikshaCBT/1.0)',
-          Accept: 'image/*,*/*;q=0.8',
-        },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(5000),
-      });
-      if (upstream.status >= 300 && upstream.status < 400) {
-        const loc = upstream.headers.get('location');
-        if (!loc) {
-          res.status(400).send('Invalid redirect');
-          return;
-        }
-        const redirectTarget = new URL(loc, safeUrl.toString());
-        await assertSafeExternalUrl(redirectTarget.toString());
-        const redirected = await fetch(redirectTarget.toString(), {
-          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ParikshaCBT/1.0)', Accept: 'image/*,*/*;q=0.8' },
+      let currentUrl = rawUrl;
+      let upstream: globalThis.Response | null = null;
+      const MAX_REDIRECTS = 4;
+
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        const safeUrl = await assertSafeExternalUrl(currentUrl);
+        upstream = await fetch(safeUrl.toString(), {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          },
           redirect: 'manual',
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(8000),
         });
-        if (!redirected.ok) {
-          res.status(redirected.status).send('Failed to fetch upstream image');
-          return;
+
+        if (upstream.status >= 300 && upstream.status < 400) {
+          const loc = upstream.headers.get('location');
+          if (!loc || hop === MAX_REDIRECTS) {
+            res.status(400).send('Invalid or too many redirects');
+            return;
+          }
+          currentUrl = new URL(loc, safeUrl.toString()).toString();
+          continue;
         }
-        const contentType = (redirected.headers.get('content-type') || '').toLowerCase();
-        if (!contentType.startsWith('image/') || contentType.includes('svg')) {
-          res.status(415).send('Upstream response is not a safe image');
-          return;
-        }
-        const buf = Buffer.from(await redirected.arrayBuffer());
-        if (buf.length > 10 * 1024 * 1024) {
-          res.status(413).send('Image too large');
-          return;
-        }
-        res.setHeader('Content-Type', contentType);
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'public, max-age=86400');
-        res.send(buf);
-        return;
+        break;
       }
-      if (!upstream.ok) {
-        res.status(upstream.status).send('Failed to fetch upstream image');
+
+      if (!upstream || !upstream.ok) {
+        res.status(upstream?.status || 502).send('Failed to fetch upstream image');
         return;
       }
       const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
@@ -1845,8 +3121,7 @@ async function createApp() {
         res.status(415).send('Upstream response is not a safe image');
         return;
       }
-      const arrayBuf = await upstream.arrayBuffer();
-      const buf = Buffer.from(arrayBuf);
+      const buf = Buffer.from(await upstream.arrayBuffer());
       if (buf.length > 10 * 1024 * 1024) {
         res.status(413).send('Image too large');
         return;
@@ -1862,9 +3137,25 @@ async function createApp() {
 
   // -------------------- AUTH & RECOVERY --------------------
   app.get('/api/auth/registration-config', (_req, res) => {
+    const candidateSenders = getOrderedCandidateSenders();
+    const smtpUser = (getSetting('smtp_user', '') || process.env.SMTP_USER || '').trim().toLowerCase();
+    const smtpPass = normalizeAppPassword(getSetting('smtp_pass', '') || process.env.SMTP_PASS || '');
+    const poolRow = smtpUser
+      ? dbGet<any>('SELECT status, is_enabled FROM email_senders WHERE LOWER(email) = LOWER(?)', [smtpUser])
+      : null;
+    const legacyConfigured =
+      Boolean(smtpUser && smtpPass) &&
+      (!poolRow || (poolRow.is_enabled === 1 && poolRow.status === 'active'));
+    const totalSenders = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM email_senders')?.c || 0;
+    const authErrorSender = dbGet<any>("SELECT id FROM email_senders WHERE status = 'auth_error' LIMIT 1");
     res.json({
       allow_student_registration: getSetting('allow_student_registration', 'true') !== 'false',
-      student_reg_otp_enabled: getSetting('student_reg_otp_enabled', 'false') !== 'false',
+      student_reg_otp_enabled: getSetting('student_reg_otp_enabled', 'true') !== 'false',
+      quick_4field_reg_enabled: getSetting('quick_4field_reg_enabled', 'false') === 'true',
+      student_approval_required: getSetting('student_approval_required', 'true') !== 'false',
+      email_otp_delivery_configured: candidateSenders.length > 0 || legacyConfigured,
+      has_auth_error: Boolean(authErrorSender && candidateSenders.length === 0),
+      total_senders: totalSenders,
     });
   });
 
@@ -1883,27 +3174,26 @@ async function createApp() {
         return;
       }
 
-      const isBootstrapAdmin = ADMIN_EMAILS.has(cleanEmail);
+      const isAdminAllowed = isApprovedAdminEmail(cleanEmail);
       const existing = dbGet<any>('SELECT * FROM users WHERE LOWER(email) = ?', [cleanEmail]);
       const now = new Date().toISOString();
 
-      if (!existing && !isBootstrapAdmin && getSetting('allow_student_registration', 'true') === 'false') {
+      if (!existing && !isAdminAllowed && getSetting('allow_student_registration', 'true') === 'false') {
         res.status(403).json({ error: 'New student self-registration is currently disabled by the administrator.' });
         return;
       }
 
-      if (requestedRole === 'admin') {
-        const willBeAdmin = existing ? (isBootstrapAdmin || existing.role === 'admin') : isBootstrapAdmin;
-        if (!willBeAdmin) {
-          res.status(403).json({ error: 'Access denied: Administrator privileges required.' });
-          return;
-        }
+      if (requestedRole === 'admin' && !isAdminAllowed) {
+        res.status(403).json({
+          error:
+            'Admin login denied: Ye email Admin Panel ke liye authorized nahi hai. Sirf approved administrator accounts hi login kar sakte hain.',
+        });
+        return;
       }
 
       let userRecord: any;
       if (existing) {
-        const finalRole: 'admin' | 'student' =
-          isBootstrapAdmin || existing.role === 'admin' ? 'admin' : 'student';
+        const finalRole: 'admin' | 'student' = isAdminAllowed ? 'admin' : 'student';
         const verifiedVal = verified.emailVerified || email_verified === true ? 1 : existing.email_verified;
         dbRun(
           `UPDATE users SET
@@ -1926,7 +3216,7 @@ async function createApp() {
         );
         userRecord = dbGet('SELECT * FROM users WHERE id = ?', [existing.id]);
       } else {
-        const finalRole: 'admin' | 'student' = isBootstrapAdmin ? 'admin' : 'student';
+        const finalRole: 'admin' | 'student' = isAdminAllowed ? 'admin' : 'student';
         const newId = verified.uid || makeId('usr');
         const generatedRoll =
           roll_number ||
@@ -1984,13 +3274,37 @@ async function createApp() {
         [cleanId, cleanId]
       );
 
+      if (role === 'admin') {
+        const emailToCheck = user?.email || cleanId;
+        if (!isApprovedAdminEmail(emailToCheck)) {
+          res.status(403).json({
+            error:
+              'Admin login denied: Ye email Admin Panel ke liye authorized nahi hai. Sirf approved administrator accounts hi login kar sakte hain.',
+          });
+          return;
+        }
+      }
+
       if (!user) {
-        res.status(401).json({ error: 'Invalid credentials. Account not found.' });
+        if (role === 'admin' && isApprovedAdminEmail(cleanId)) {
+          res.status(401).json({
+            error:
+              'Approved admin email mil gaya hai, lekin is account par password set nahi hai. "Sign In with Authorized Google Account" button se direct login karein (ya Admin Panel me iska password set karwayein).',
+          });
+          return;
+        }
+        res.status(401).json({
+          error: 'No account found with this Email or Roll Number. Please register first under "New Registration" or use "Continue with Google".',
+        });
         return;
       }
 
-      if (role === 'admin' && user.role !== 'admin') {
-        res.status(403).json({ error: 'Access denied: Administrator privileges required.' });
+      const effectiveRole: 'admin' | 'student' = isApprovedAdminEmail(user.email) ? 'admin' : 'student';
+      if (role === 'admin' && effectiveRole !== 'admin') {
+        res.status(403).json({
+          error:
+            'Admin login denied: Ye email Admin Panel ke liye authorized nahi hai. Sirf approved administrator accounts hi login kar sakte hain.',
+        });
         return;
       }
 
@@ -1999,32 +3313,360 @@ async function createApp() {
         return;
       }
 
+      if (user.status === 'pending' && effectiveRole !== 'admin') {
+        res.status(403).json({
+          error: 'Your profile is awaiting approval from the examination center. Please try again once approved.',
+        });
+        return;
+      }
+
       if (user.password_hash && !verifyPassword(pass, user.password_hash)) {
-        res.status(401).json({ error: 'Incorrect password. Please try again.' });
+        res.status(401).json({ error: 'Incorrect password. Please check your password or use "Forgot Password?".' });
         return;
       }
 
       if (!user.password_hash) {
-        res.status(401).json({ error: 'Password login not set for this Google account. Please use Google Sign-In or reset your password.' });
+        res.status(401).json({
+          error: 'This Google account does not have a password set yet. Please click "Continue with Google" or use "Forgot Password?" to create a password.',
+        });
         return;
+      }
+
+      if (user.role !== effectiveRole) {
+        dbRun('UPDATE users SET role = ?, updated_at = ? WHERE id = ?', [
+          effectiveRole,
+          new Date().toISOString(),
+          user.id,
+        ]);
+        persistDbImmediate();
+        user.role = effectiveRole;
       }
 
       const token = signToken({
         id: user.id,
         email: user.email,
-        role: user.role,
+        role: effectiveRole,
         name: user.name,
       });
 
-      res.json({ user: sanitizeUser(user), token });
+      res.json({ user: sanitizeUser({ ...user, role: effectiveRole }), token });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Login failed' });
     }
   });
 
+  const hashRegOtp = (email: string, otp: string): string => {
+    return crypto
+      .createHmac('sha256', SESSION_SECRET)
+      .update(`${email.trim().toLowerCase()}:${otp.trim()}`)
+      .digest('hex');
+  };
+
+  const maskEmailAddress = (email: string): string => {
+    const parts = email.split('@');
+    const local = parts[0] || '';
+    const domain = parts[1] || 'gmail.com';
+    const prefix = local.slice(0, Math.min(2, local.length));
+    return `${prefix}***@${domain}`;
+  };
+
+  const generateUniqueRollNumber = (): string => {
+    for (let i = 0; i < 10; i++) {
+      const candidate = `ROLL-${crypto.randomInt(100000, 1000000)}`;
+      const exists = dbGet('SELECT id FROM users WHERE roll_number = ?', [candidate]);
+      if (!exists) return candidate;
+    }
+    return `ROLL-${Date.now().toString().slice(-6)}`;
+  };
+
+  app.post('/api/auth/register/send-otp', authRateLimiter, async (req, res) => {
+    try {
+      if (getSetting('allow_student_registration', 'true') === 'false') {
+        res.status(403).json({ error: 'New student self-registration is currently disabled by the administrator.' });
+        return;
+      }
+
+      const { name, email, mobile, password, googleToken } = req.body || {};
+      const cleanName = String(name || '').trim();
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanMobile = String(mobile || '').trim();
+      const pass = String(password || '');
+
+      if (cleanName.length < 2 || cleanName.length > 120) {
+        res.status(400).json({ error: 'Please enter your valid full name (at least 2 characters).' });
+        return;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Please enter a valid Gmail or email address.' });
+        return;
+      }
+      if (pass.length < 6 || pass.length > 128) {
+        res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+        return;
+      }
+
+      const existing = dbGet<any>('SELECT id FROM users WHERE LOWER(email) = LOWER(?)', [cleanEmail]);
+      if (existing) {
+        res.status(409).json({
+          error: 'This email is already registered. Please sign in from the "Candidate Login" tab or reset your password.',
+        });
+        return;
+      }
+
+      const otpCode = String(crypto.randomInt(100000, 1000000));
+      const otpHash = hashRegOtp(cleanEmail, otpCode);
+      const passHash = hashPassword(pass);
+      const expiresAt = Date.now() + 10 * 60 * 1000;
+      const now = new Date().toISOString();
+
+      dbRun('UPDATE registration_otps SET used = 1 WHERE LOWER(email) = LOWER(?) AND used = 0', [cleanEmail]);
+      dbRun(
+        `INSERT INTO registration_otps (id, email, name, mobile, password_hash, otp_hash, attempts, expires_at, used, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, ?)`,
+        [makeId('rotp'), cleanEmail, cleanName, cleanMobile, passHash, otpHash, expiresAt, now]
+      );
+      persistDbImmediate();
+
+      const safeDisplayName = cleanName.replace(/[<>&"]/g, '');
+      const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden; background: #ffffff;">
+          <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
+            <h2 style="margin: 0; font-size: 18px;">BEGUSARAI DIGITAL CENTER • Pariksha CBT</h2>
+            <p style="margin: 4px 0 0; font-size: 12px; color: #94a3b8;">Candidate Registration Email Verification OTP</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b;">
+            <p style="margin-top: 0; font-size: 14px;">Dear <strong>${safeDisplayName}</strong>,</p>
+            <p style="font-size: 13px; line-height: 1.6; color: #475569;">
+              Enter this 6-digit verification OTP on the Registration screen to verify your email and activate your CBT Student account:
+            </p>
+            <div style="margin: 20px 0; padding: 16px; background: #eff6ff; border: 2px dashed #3b82f6; border-radius: 10px; text-align: center;">
+              <span style="font-family: monospace; font-size: 30px; font-weight: 800; letter-spacing: 6px; color: #1d4ed8;">${otpCode}</span>
+            </div>
+            <p style="font-size: 12px; color: #64748b;">
+              This OTP is valid for 10 minutes. Do not share this code with anyone.
+            </p>
+          </div>
+        </div>
+      `;
+
+      const mailRes = await dispatchEmail({
+        to: cleanEmail,
+        subject: 'Begusarai Digital Center • Registration Verification OTP',
+        html,
+        googleToken: typeof googleToken === 'string' ? googleToken : undefined,
+      });
+
+      if (!mailRes.sent) {
+        res.status(400).json({
+          error:
+            mailRes.method === 'limit_reached'
+              ? 'Email verification limit is reached right now. Please continue with Google below or try again later.'
+              : 'Email verification is temporarily unavailable. Please continue with Google below or contact the examination center.',
+        });
+        return;
+      }
+
+      const masked = maskEmailAddress(cleanEmail);
+      res.json({
+        sent: true,
+        otp_required: true,
+        email: cleanEmail,
+        masked_email: masked,
+        expires_in_seconds: 600,
+        message: `6-digit verification OTP has been sent to ${masked}. Enter the OTP below to complete registration.`,
+      });
+    } catch (err: any) {
+      console.error('[Registration Send OTP Error]', err);
+      res.status(500).json({ error: err?.message || 'Failed to send registration OTP' });
+    }
+  });
+
+  app.post('/api/auth/register/verify-otp', authRateLimiter, (req, res) => {
+    try {
+      if (getSetting('allow_student_registration', 'true') === 'false') {
+        res.status(403).json({ error: 'New student self-registration is currently disabled by the administrator.' });
+        return;
+      }
+
+      const { email, otp } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanOtp = String(otp || '').trim();
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Valid email address is required.' });
+        return;
+      }
+      if (!/^\d{6}$/.test(cleanOtp)) {
+        res.status(400).json({ error: 'Please enter a valid 6-digit numeric OTP code.' });
+        return;
+      }
+
+      const otpRow = dbGet<any>(
+        'SELECT * FROM registration_otps WHERE LOWER(email) = LOWER(?) AND used = 0 ORDER BY created_at DESC LIMIT 1',
+        [cleanEmail]
+      );
+      if (!otpRow || Date.now() > Number(otpRow.expires_at)) {
+        res.status(400).json({ error: 'OTP has expired or was not found. Please request a new OTP.' });
+        return;
+      }
+
+      const attempts = Number(otpRow.attempts || 0);
+      if (attempts >= 5) {
+        dbRun('UPDATE registration_otps SET used = 1 WHERE id = ?', [otpRow.id]);
+        persistDbImmediate();
+        res.status(429).json({ error: 'Too many incorrect OTP attempts. Please request a new OTP.' });
+        return;
+      }
+
+      const expectedHex = String(otpRow.otp_hash || '');
+      const actualHex = hashRegOtp(cleanEmail, cleanOtp);
+      const isMatch =
+        expectedHex.length === actualHex.length &&
+        crypto.timingSafeEqual(Buffer.from(expectedHex, 'hex'), Buffer.from(actualHex, 'hex'));
+
+      if (!isMatch) {
+        const nextAttempts = attempts + 1;
+        dbRun('UPDATE registration_otps SET attempts = ?, used = ? WHERE id = ?', [
+          nextAttempts,
+          nextAttempts >= 5 ? 1 : 0,
+          otpRow.id,
+        ]);
+        persistDbImmediate();
+        const left = Math.max(0, 5 - nextAttempts);
+        res.status(400).json({
+          error:
+            left > 0
+              ? `Invalid OTP code. Please check your email inbox/spam (${left} attempt${left === 1 ? '' : 's'} remaining).`
+              : 'Invalid OTP code. Maximum attempts reached — please request a new OTP.',
+        });
+        return;
+      }
+
+      const existing = dbGet<any>('SELECT id FROM users WHERE LOWER(email) = LOWER(?)', [cleanEmail]);
+      if (existing) {
+        dbRun('UPDATE registration_otps SET used = 1 WHERE id = ?', [otpRow.id]);
+        persistDbImmediate();
+        res.status(409).json({
+          error: 'This email is already registered. Please sign in from the Candidate Login tab.',
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const newId = makeId('usr');
+      const roll = generateUniqueRollNumber();
+      const gateToken = `GATE-${roll.replace(/[^0-9]/g, '').slice(-6) || '100001'}`;
+
+      db.run('BEGIN TRANSACTION;');
+      try {
+        db.run('UPDATE registration_otps SET used = 1 WHERE LOWER(email) = LOWER(?)', [cleanEmail]);
+        db.run(
+          `INSERT INTO users (id, name, email, mobile, roll_number, password_hash, role, status, admit_card_enabled, email_verified, entry_token, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'student', 'active', 1, 1, ?, ?, ?)`,
+          [newId, otpRow.name, cleanEmail, otpRow.mobile || '', roll, otpRow.password_hash, gateToken, now, now]
+        );
+        db.run('COMMIT;');
+      } catch (txErr) {
+        try {
+          db.run('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw txErr;
+      }
+
+      persistDbImmediate();
+      const createdUser = dbGet<any>('SELECT * FROM users WHERE id = ?', [newId]);
+      const token = signToken({
+        id: createdUser.id,
+        email: createdUser.email,
+        role: createdUser.role,
+        name: createdUser.name,
+      });
+
+      res.json({
+        user: sanitizeUser(createdUser),
+        token,
+        message: 'Email verified via OTP! Your candidate account and Roll Number are now active.',
+      });
+    } catch (err: any) {
+      console.error('[Registration Verify OTP Error]', err);
+      res.status(500).json({ error: err?.message || 'OTP verification failed' });
+    }
+  });
+
+  app.post('/api/auth/register/direct', authRateLimiter, (req, res) => {
+    try {
+      if (getSetting('allow_student_registration', 'true') === 'false') {
+        res.status(403).json({ error: 'New student self-registration is currently disabled by the administrator.' });
+        return;
+      }
+      if (getSetting('student_reg_otp_enabled', 'true') !== 'false') {
+        res.status(403).json({ error: 'Email OTP verification is required to register.' });
+        return;
+      }
+
+      const { name, email, mobile, password } = req.body || {};
+      const cleanName = String(name || '').trim();
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanMobile = String(mobile || '').trim();
+      const pass = String(password || '');
+
+      if (cleanName.length < 2 || cleanName.length > 120) {
+        res.status(400).json({ error: 'Please enter your valid full name (at least 2 characters).' });
+        return;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (pass.length < 6 || pass.length > 128) {
+        res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+        return;
+      }
+
+      const existing = dbGet<any>('SELECT id FROM users WHERE LOWER(email) = LOWER(?)', [cleanEmail]);
+      if (existing) {
+        res.status(409).json({
+          error: 'This email is already registered. Please sign in from the Candidate Login tab.',
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const newId = makeId('usr');
+      const roll = generateUniqueRollNumber();
+      const gateToken = `GATE-${roll.replace(/[^0-9]/g, '').slice(-6) || '100001'}`;
+
+      dbRun(
+        `INSERT INTO users (id, name, email, mobile, roll_number, password_hash, role, status, admit_card_enabled, email_verified, entry_token, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'student', 'active', 1, 1, ?, ?, ?)`,
+        [newId, cleanName, cleanEmail, cleanMobile, roll, hashPassword(pass), gateToken, now, now]
+      );
+      persistDbImmediate();
+
+      const createdUser = dbGet<any>('SELECT * FROM users WHERE id = ?', [newId]);
+      const token = signToken({
+        id: createdUser.id,
+        email: createdUser.email,
+        role: createdUser.role,
+        name: createdUser.name,
+      });
+
+      res.json({
+        user: sanitizeUser(createdUser),
+        token,
+        message: 'Candidate registered and activated successfully!',
+      });
+    } catch (err: any) {
+      console.error('[Direct Registration Error]', err);
+      res.status(500).json({ error: err?.message || 'Registration failed' });
+    }
+  });
+
   app.post('/api/auth/google', authRateLimiter, async (req, res) => {
     try {
-      const { email, name, forceRole, idToken, googleToken } = req.body || {};
+      const { email, name, forceRole, idToken, googleToken, roll_number: hintRollNumber } = req.body || {};
       if (!email) {
         res.status(400).json({ error: 'Google account email missing' });
         return;
@@ -2033,12 +3675,14 @@ async function createApp() {
       const cleanEmail = String(email).trim().toLowerCase();
       let tokenVerified = false;
       let verifiedName: string | undefined;
+      let verifiedUid: string | undefined;
 
       if (idToken) {
         const fbVerified = await verifyFirebaseIdToken(String(idToken));
         if (fbVerified && fbVerified.email === cleanEmail) {
           tokenVerified = true;
           verifiedName = fbVerified.name;
+          verifiedUid = fbVerified.uid;
         }
       }
       if (!tokenVerified && googleToken) {
@@ -2054,25 +3698,48 @@ async function createApp() {
         return;
       }
 
-      const isBootstrapAdmin = ADMIN_EMAILS.has(cleanEmail);
+      const isAdminAllowed = isApprovedAdminEmail(cleanEmail);
       let user = dbGet<any>('SELECT * FROM users WHERE LOWER(email) = ?', [cleanEmail]);
       const now = new Date().toISOString();
 
+      if (forceRole === 'admin' && !isAdminAllowed) {
+        res.status(403).json({
+          error:
+            'Admin login denied: Ye Google account Admin Panel ke liye approved nahi hai. Sirf authorized administrator accounts hi login kar sakte hain.',
+        });
+        return;
+      }
+
+      if (user && user.status === 'inactive') {
+        res.status(403).json({ error: 'Your account has been deactivated by the administrator.' });
+        return;
+      }
+
+      if (user && user.status === 'pending' && !isAdminAllowed) {
+        res.status(403).json({
+          error: 'Your profile is awaiting approval from the examination center. Please try again once approved.',
+        });
+        return;
+      }
+
       if (!user) {
-        if (forceRole === 'admin' && !isBootstrapAdmin) {
-          res.status(403).json({ error: 'This Google account does not have administrator privileges.' });
-          return;
-        }
-        if (!isBootstrapAdmin && getSetting('allow_student_registration', 'true') === 'false') {
+        if (!isAdminAllowed && getSetting('allow_student_registration', 'true') === 'false') {
           res.status(403).json({ error: 'New student registration is currently disabled by the administrator.' });
           return;
         }
-        const assignedRole: 'admin' | 'student' = isBootstrapAdmin ? 'admin' : 'student';
-        const newId = makeId('usr');
+        const assignedRole: 'admin' | 'student' = isAdminAllowed ? 'admin' : 'student';
+        const uidTaken = verifiedUid ? dbGet<any>('SELECT id FROM users WHERE id = ?', [verifiedUid]) : null;
+        const newId = verifiedUid && !uidTaken ? verifiedUid : makeId('usr');
+        const cleanHintRoll = typeof hintRollNumber === 'string' ? hintRollNumber.trim() : '';
+        const hintRollTaken = cleanHintRoll
+          ? dbGet<any>('SELECT id FROM users WHERE roll_number = ?', [cleanHintRoll])
+          : null;
         const roll =
-          assignedRole === 'admin'
+          cleanHintRoll && !hintRollTaken
+            ? cleanHintRoll
+            : assignedRole === 'admin'
             ? `ADMIN-${Date.now().toString().slice(-4)}`
-            : `ROLL-${Date.now().toString().slice(-6)}`;
+            : generateUniqueRollNumber();
         dbRun(
           `INSERT INTO users (id, name, email, roll_number, role, status, admit_card_enabled, email_verified, entry_token, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, 'active', 1, 1, ?, ?, ?)`,
@@ -2080,18 +3747,21 @@ async function createApp() {
         );
         user = dbGet('SELECT * FROM users WHERE id = ?', [newId]);
       } else {
-        if (isBootstrapAdmin && user.role !== 'admin') {
-          dbRun('UPDATE users SET role = "admin", email_verified = 1, updated_at = ? WHERE id = ?', [now, user.id]);
+        const expectedRole: 'admin' | 'student' = isAdminAllowed ? 'admin' : 'student';
+        if (user.role !== expectedRole) {
+          dbRun('UPDATE users SET role = ?, email_verified = 1, updated_at = ? WHERE id = ?', [
+            expectedRole,
+            now,
+            user.id,
+          ]);
           user = dbGet('SELECT * FROM users WHERE id = ?', [user.id]);
+        } else {
+          dbRun('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [now, user.id]);
+          user.email_verified = 1;
         }
-        if (forceRole === 'admin' && user.role !== 'admin') {
-          res.status(403).json({ error: 'This Google account does not have administrator privileges.' });
-          return;
-        }
-        dbRun('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [now, user.id]);
-        user.email_verified = 1;
       }
 
+      persistDbImmediate();
       const token = signToken({
         id: user.id,
         email: user.email,
@@ -2115,7 +3785,7 @@ async function createApp() {
       res.status(401).json({ error: 'Session expired or invalid token. Please log in again.' });
       return;
     }
-    const resolvedRole = ADMIN_EMAILS.has(String(dbUser.email).toLowerCase()) || dbUser.role === 'admin' ? 'admin' : 'student';
+    const resolvedRole = isApprovedAdminEmail(dbUser.email) ? 'admin' : 'student';
     res.json({
       valid: true,
       user: sanitizeUser({ ...dbUser, role: resolvedRole }),
@@ -2141,20 +3811,30 @@ async function createApp() {
 
       const otpCode = String(crypto.randomInt(100000, 1000000));
       const expiresAt = Date.now() + 10 * 60 * 1000;
+      dbRun('UPDATE password_otps SET used = 1 WHERE LOWER(email) = LOWER(?) AND used = 0', [user.email]);
       dbRun(
         'INSERT INTO password_otps (id, email, otp_code, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)',
         [makeId('otp'), user.email, otpCode, expiresAt, new Date().toISOString()]
       );
+      persistDbImmediate();
 
       const parts = user.email.split('@');
       const masked = `${parts[0].slice(0, 2)}***@${parts[1] || 'gmail.com'}`;
 
+      const esc = (v: unknown) =>
+        String(v ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+
       const html = `
         <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; padding: 24px;">
           <h2 style="color: #0f172a; margin-top: 0;">Pariksha CBT • Password Reset OTP</h2>
-          <p>Dear <strong>${user.name}</strong> (${user.roll_number}),</p>
+          <p>Dear <strong>${esc(user.name)}</strong> (${esc(user.roll_number)}),</p>
           <p>Your 6-digit password reset code is:</p>
-          <div style="font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #1d4ed8; background: #eff6ff; padding: 14px; text-align: center; border-radius: 8px;">${otpCode}</div>
+          <div style="font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #1d4ed8; background: #eff6ff; padding: 14px; text-align: center; border-radius: 8px;">${esc(otpCode)}</div>
           <p style="font-size: 12px; color: #64748b; margin-top: 16px;">Valid for 10 minutes.</p>
         </div>
       `;
@@ -2168,7 +3848,10 @@ async function createApp() {
 
       if (!mailRes.sent) {
         res.status(400).json({
-          error: 'Email delivery is not configured on the server yet. Please contact the Administrator to reset your password or configure Gmail SMTP.',
+          error:
+            mailRes.method === 'limit_reached' || mailRes.method === 'smtp_error'
+              ? mailRes.message
+              : 'Email delivery is not configured on the server yet. Please contact the Administrator to reset your password or configure Gmail SMTP.',
         });
         return;
       }
@@ -2202,12 +3885,13 @@ async function createApp() {
         res.status(400).json({ error: 'Invalid or expired OTP code.' });
         return;
       }
-      dbRun('UPDATE password_otps SET used = 1 WHERE id = ?', [otpRow.id]);
+      dbRun('UPDATE password_otps SET used = 1 WHERE LOWER(email) = LOWER(?) AND used = 0', [String(email).trim()]);
       dbRun('UPDATE users SET password_hash = ?, updated_at = ? WHERE LOWER(email) = LOWER(?)', [
         hashPassword(String(new_password)),
         new Date().toISOString(),
         String(email).trim(),
       ]);
+      persistDbImmediate();
       res.json({ message: 'Password reset successfully! Please log in with your new password.' });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Password verification failed' });
@@ -2305,6 +3989,7 @@ async function createApp() {
       ]
     );
 
+    persistDbImmediate();
     const updated = dbGet('SELECT * FROM users WHERE id = ?', [id]);
     res.json({ user: sanitizeUser(updated), message: 'Profile updated successfully' });
   });
@@ -2328,11 +4013,22 @@ async function createApp() {
   });
 
   // -------------------- EXAMS ENDPOINTS --------------------
-  app.get('/api/exams', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/exams', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const localActiveExamCount =
+        dbGet<{ c: number }>("SELECT COUNT(*) as c FROM exams WHERE status IN ('live', 'scheduled') AND is_active != 0")?.c || 0;
+      if (localActiveExamCount <= 1) {
+        await autoBootstrapExamsFromFirestore();
+      }
+    } catch {
+      // never fail /api/exams if remote Firestore is unreachable
+    }
+    promoteDueScheduledExams();
     const isAdminCaller = req.auth?.role === 'admin';
     const useStudentView = !isAdminCaller || String(req.query.role || '') === 'student';
     const studentId = isAdminCaller && req.query.student_id ? String(req.query.student_id) : req.auth!.id;
     const accessMode = getSetting('exam_access_mode', 'custom_or_open');
+    const globalCalcEnabled = getSetting('student_calculator_enabled', 'true') !== 'false';
 
     let exams = dbAll<any>(
       `SELECT e.*, s.name as subject_name,
@@ -2353,7 +4049,7 @@ async function createApp() {
         exams = exams.filter((e) => e.id === assignedExamId);
       }
 
-      exams = exams.filter((e) => e.status !== 'draft');
+      exams = exams.filter((e) => e.status !== 'draft' && e.status !== 'inactive' && e.is_active !== 0);
 
       exams = exams.map((e) => {
         const attempts = studentId
@@ -2390,12 +4086,15 @@ async function createApp() {
           is_assigned_to_student: assignedExamId === e.id,
           seat_number: verif?.seat_number || student?.seat_number || null,
           gate_verification_status: verif?.verification_status || 'pending',
+          calculator_enabled: globalCalcEnabled && e.calculator_enabled !== 0 ? 1 : 0,
         };
       });
     } else {
       exams = exams.map((e) => ({
         ...e,
         question_count: e.assigned_question_count || e.total_questions || 0,
+        calculator_enabled: e.calculator_enabled !== 0 ? 1 : 0,
+        global_calculator_enabled: globalCalcEnabled,
       }));
     }
 
@@ -2403,6 +4102,7 @@ async function createApp() {
   });
 
   app.get('/api/exams/:id', requireAuth, (req: AuthedRequest, res) => {
+    promoteDueScheduledExams();
     const id = String(req.params.id);
     const isAdminCaller = req.auth?.role === 'admin';
     const exam = dbGet<any>(
@@ -2429,9 +4129,9 @@ async function createApp() {
          q.option_a_en, q.option_a_hi, q.option_b_en, q.option_b_hi,
          q.option_c_en, q.option_c_hi, q.option_d_en, q.option_d_hi,
          q.option_a_image_url, q.option_b_image_url, q.option_c_image_url, q.option_d_image_url,
-         q.image_url, q.has_diagram, q.difficulty, q.marks, q.negative_marks, q.language_mode`;
+         q.image_url, q.supporting_images_json, q.has_diagram, q.difficulty, q.marks, q.negative_marks, q.language_mode`;
 
-    const questions = dbAll<any>(
+    const rawExamQuestions = dbAll<any>(
       `SELECT ${questionColumns}, s.name as subject_name, t.name as topic_name, eq.order_index
        FROM exam_questions eq
        JOIN questions q ON eq.question_id = q.id
@@ -2441,9 +4141,30 @@ async function createApp() {
        ORDER BY eq.order_index ASC, q.created_at ASC`,
       [id]
     );
+    const questions = rawExamQuestions.map((q) => {
+      let supportingImages: string[] = [];
+      try {
+        if (q.supporting_images_json) {
+          const arr = JSON.parse(q.supporting_images_json);
+          if (Array.isArray(arr)) supportingImages = arr.filter((u) => typeof u === 'string' && u.length > 0);
+        }
+      } catch {
+        supportingImages = [];
+      }
+      return { ...q, supporting_images: supportingImages };
+    });
 
+    const globalCalcEnabled = getSetting('student_calculator_enabled', 'true') !== 'false';
     res.json({
       ...exam,
+      calculator_enabled: isAdminCaller
+        ? exam.calculator_enabled !== 0
+          ? 1
+          : 0
+        : globalCalcEnabled && exam.calculator_enabled !== 0
+        ? 1
+        : 0,
+      global_calculator_enabled: globalCalcEnabled,
       assigned_question_count: questions.length,
       questions,
     });
@@ -2463,8 +4184,8 @@ async function createApp() {
           id, name, exam_code, exam_category, exam_type, description, subject_id,
           total_questions, total_marks, passing_marks, duration_minutes, positive_marks, negative_marks,
           language_mode, difficulty_level, exam_mode, start_datetime, end_datetime, status, instructions,
-          is_active, results_published, admit_card_enabled, allow_reattempt, max_attempts, require_gate_verification, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+          is_active, results_published, admit_card_enabled, allow_reattempt, max_attempts, require_gate_verification, calculator_enabled, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           b.name || 'Untitled CBT Exam',
@@ -2491,6 +4212,7 @@ async function createApp() {
           b.allow_reattempt === 0 || b.allow_reattempt === false ? 0 : 1,
           Number(b.max_attempts || 0),
           b.require_gate_verification ? 1 : 0,
+          b.calculator_enabled === 0 || b.calculator_enabled === false ? 0 : 1,
           now,
         ]
       );
@@ -2541,7 +4263,7 @@ async function createApp() {
         `UPDATE exams SET
           name = ?, description = ?, subject_id = ?, total_questions = ?, total_marks = ?,
           duration_minutes = ?, negative_marks = ?, start_datetime = ?, end_datetime = ?,
-          status = ?, instructions = ?, results_published = ?, allow_reattempt = ?, max_attempts = ?
+          status = ?, is_active = ?, is_locked = ?, instructions = ?, results_published = ?, allow_reattempt = ?, max_attempts = ?, calculator_enabled = ?
         WHERE id = ?`,
         [
           b.name ?? existing.name,
@@ -2554,10 +4276,13 @@ async function createApp() {
           b.start_datetime ?? existing.start_datetime,
           b.end_datetime ?? existing.end_datetime,
           b.status ?? existing.status,
+          b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active ?? 1,
+          b.is_locked !== undefined ? (b.is_locked ? 1 : 0) : existing.is_locked ?? 0,
           b.instructions ?? existing.instructions,
           b.results_published !== undefined ? (b.results_published ? 1 : 0) : existing.results_published,
           b.allow_reattempt !== undefined ? (b.allow_reattempt ? 1 : 0) : existing.allow_reattempt,
           Number(b.max_attempts ?? existing.max_attempts),
+          b.calculator_enabled !== undefined ? (b.calculator_enabled ? 1 : 0) : existing.calculator_enabled ?? 1,
           id,
         ]
       );
@@ -2620,6 +4345,7 @@ async function createApp() {
       dbRun('UPDATE exams SET results_published = ? WHERE id = ?', [publishVal, id]);
       dbRun('UPDATE results SET is_published = ? WHERE exam_id = ?', [publishVal, id]);
     }
+    persistDbImmediate();
     res.json({
       success: true,
       published: publishVal === 1,
@@ -2631,6 +4357,7 @@ async function createApp() {
     const id = String(req.params.id);
     const enabled = req.body?.enabled !== false ? 1 : 0;
     dbRun('UPDATE exams SET admit_card_enabled = ? WHERE id = ?', [enabled, id]);
+    persistDbImmediate();
     res.json({ success: true, admit_card_enabled: enabled });
   });
 
@@ -2639,7 +4366,46 @@ async function createApp() {
     const allow = req.body?.allow_reattempt !== false ? 1 : 0;
     const maxAttempts = Number(req.body?.max_attempts || 0);
     dbRun('UPDATE exams SET allow_reattempt = ?, max_attempts = ? WHERE id = ?', [allow, maxAttempts, id]);
+    persistDbImmediate();
     res.json({ success: true, allow_reattempt: allow, max_attempts: maxAttempts });
+  });
+
+  app.post('/api/exams/:id/calculator', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const enabled = req.body?.enabled !== false && req.body?.enabled !== 0 ? 1 : 0;
+    if (id === 'all') {
+      dbRun('UPDATE exams SET calculator_enabled = ?', [enabled]);
+    } else {
+      dbRun('UPDATE exams SET calculator_enabled = ? WHERE id = ?', [enabled, id]);
+    }
+    persistDbImmediate();
+    res.json({ success: true, calculator_enabled: enabled });
+  });
+
+  app.post('/api/exams/:id/access-control', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const existing = dbGet<any>('SELECT * FROM exams WHERE id = ?', [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Exam not found' });
+      return;
+    }
+    const b = req.body || {};
+    const nextIsActive = b.is_active !== undefined ? (b.is_active === false || b.is_active === 0 ? 0 : 1) : existing.is_active ?? 1;
+    const nextIsLocked = b.is_locked !== undefined ? (b.is_locked === false || b.is_locked === 0 ? 0 : 1) : existing.is_locked ?? 0;
+    const nextStatus =
+      b.status && ['draft', 'scheduled', 'live', 'completed'].includes(String(b.status))
+        ? String(b.status)
+        : existing.status;
+    const nextStart = b.start_datetime !== undefined ? (b.start_datetime ? String(b.start_datetime) : null) : existing.start_datetime;
+    const nextEnd = b.end_datetime !== undefined ? (b.end_datetime ? String(b.end_datetime) : null) : existing.end_datetime;
+
+    dbRun(
+      'UPDATE exams SET is_active = ?, is_locked = ?, status = ?, start_datetime = ?, end_datetime = ? WHERE id = ?',
+      [nextIsActive, nextIsLocked, nextStatus, nextStart, nextEnd, id]
+    );
+    persistDbImmediate();
+    const updated = dbGet<any>('SELECT * FROM exams WHERE id = ?', [id]);
+    res.json(updated);
   });
 
   app.post('/api/exams/manual-save', requireAdmin, (req, res) => {
@@ -2725,14 +4491,22 @@ async function createApp() {
         qIds.push(finalQId);
       }
 
-      const existsExam = dbGet('SELECT id FROM exams WHERE id = ?', [targetExamId]);
+      const existsExam = dbGet<any>('SELECT * FROM exams WHERE id = ?', [targetExamId]);
+      const manualCalcEnabled =
+        examPayload.calculator_enabled !== undefined
+          ? examPayload.calculator_enabled === 0 || examPayload.calculator_enabled === false
+            ? 0
+            : 1
+          : existsExam
+          ? existsExam.calculator_enabled ?? 1
+          : 1;
       if (existsExam) {
         dbRun(
           `UPDATE exams SET
             name = ?, exam_code = ?, exam_category = ?, exam_type = ?, description = ?,
             duration_minutes = ?, total_questions = ?, total_marks = ?, passing_marks = ?,
             language_mode = ?, difficulty_level = ?, exam_mode = ?, negative_marks = ?,
-            start_datetime = ?, end_datetime = ?, status = ?, instructions = ?
+            start_datetime = ?, end_datetime = ?, status = ?, instructions = ?, calculator_enabled = ?
           WHERE id = ?`,
           [
             examPayload.name, examPayload.exam_code || '', examPayload.exam_category || 'General', examPayload.exam_type || 'Mock Test',
@@ -2740,6 +4514,7 @@ async function createApp() {
             Number(examPayload.passing_marks) || 33, examPayload.language_mode || 'bilingual', examPayload.difficulty_level || 'Mixed',
             examPayload.exam_mode || 'Full Test', Number(examPayload.negative_marks) || 0,
             examPayload.start_datetime || now, examPayload.end_datetime || now, finalStatus, examPayload.instructions || '',
+            manualCalcEnabled,
             targetExamId,
           ]
         );
@@ -2748,8 +4523,8 @@ async function createApp() {
           `INSERT INTO exams (
             id, name, exam_code, exam_category, exam_type, description,
             total_questions, total_marks, passing_marks, duration_minutes, negative_marks,
-            language_mode, difficulty_level, exam_mode, start_datetime, end_datetime, status, instructions, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            language_mode, difficulty_level, exam_mode, start_datetime, end_datetime, status, instructions, calculator_enabled, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             targetExamId, examPayload.name, examPayload.exam_code || '', examPayload.exam_category || 'General',
             examPayload.exam_type || 'Mock Test', examPayload.description || '',
@@ -2757,7 +4532,7 @@ async function createApp() {
             Number(examPayload.duration_minutes) || 60, Number(examPayload.negative_marks) || 0,
             examPayload.language_mode || 'bilingual', examPayload.difficulty_level || 'Mixed',
             examPayload.exam_mode || 'Full Test', examPayload.start_datetime || now, examPayload.end_datetime || now,
-            finalStatus, examPayload.instructions || '', now,
+            finalStatus, examPayload.instructions || '', manualCalcEnabled, now,
           ]
         );
       }
@@ -2832,6 +4607,7 @@ async function createApp() {
   // -------------------- EXAM ATTEMPT ENGINE --------------------
   app.post('/api/attempts/start', requireAuth, (req: AuthedRequest, res) => {
     try {
+      promoteDueScheduledExams();
       const { exam_id, student_id } = req.body || {};
       const targetStudentId = req.auth?.role === 'admin' && student_id ? student_id : req.auth!.id;
 
@@ -2841,9 +4617,24 @@ async function createApp() {
         return;
       }
 
-      if (req.auth?.role !== 'admin' && exam.status === 'draft') {
-        res.status(403).json({ error: 'This examination is not open for candidates yet.' });
-        return;
+      if (req.auth?.role !== 'admin') {
+        if (exam.is_active === 0) {
+          res.status(403).json({ error: 'This examination is currently hidden by the administrator.' });
+          return;
+        }
+        if (exam.is_locked === 1) {
+          res.status(403).json({ error: 'This examination is currently locked by the administrator. Please wait until it is unlocked.' });
+          return;
+        }
+        if (exam.status === 'draft' || exam.status === 'scheduled') {
+          res.status(403).json({
+            error:
+              exam.status === 'scheduled' && exam.start_datetime
+                ? `This examination is scheduled to open on ${new Date(exam.start_datetime).toLocaleString('en-IN')}.`
+                : 'This examination is not open for candidates yet.',
+          });
+          return;
+        }
       }
 
       // Gate verification check
@@ -2890,6 +4681,7 @@ async function createApp() {
           'INSERT INTO exam_attempts (id, exam_id, student_id, status, start_time, tab_switches, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)',
           [attemptId, exam_id, targetStudentId, 'in_progress', now, now]
         );
+        persistDbImmediate();
         attempt = dbGet('SELECT * FROM exam_attempts WHERE id = ?', [attemptId]);
       }
 
@@ -2899,7 +4691,7 @@ async function createApp() {
           q.option_a_en, q.option_a_hi, q.option_b_en, q.option_b_hi,
           q.option_c_en, q.option_c_hi, q.option_d_en, q.option_d_hi,
           q.option_a_image_url, q.option_b_image_url, q.option_c_image_url, q.option_d_image_url,
-          q.image_url, q.has_diagram, q.difficulty, q.marks, q.negative_marks, q.language_mode
+          q.image_url, q.supporting_images_json, q.has_diagram, q.difficulty, q.marks, q.negative_marks, q.language_mode
          FROM exam_questions eq
          JOIN questions q ON eq.question_id = q.id
          LEFT JOIN subjects s ON q.subject_id = s.id
@@ -2917,7 +4709,7 @@ async function createApp() {
             q.option_a_en, q.option_a_hi, q.option_b_en, q.option_b_hi,
             q.option_c_en, q.option_c_hi, q.option_d_en, q.option_d_hi,
             q.option_a_image_url, q.option_b_image_url, q.option_c_image_url, q.option_d_image_url,
-            q.image_url, q.has_diagram, q.difficulty, q.marks, q.negative_marks, q.language_mode
+            q.image_url, q.supporting_images_json, q.has_diagram, q.difficulty, q.marks, q.negative_marks, q.language_mode
            FROM questions q
            LEFT JOIN subjects s ON q.subject_id = s.id
            LEFT JOIN topics t ON q.topic_id = t.id
@@ -2925,6 +4717,20 @@ async function createApp() {
           [Math.max(10, Number(exam.total_questions || 10))]
         );
       }
+
+      const safeQuestions = rawQuestions.map((q) => {
+        let supportingImages: string[] = [];
+        try {
+          if (q.supporting_images_json) {
+            const arr = JSON.parse(q.supporting_images_json);
+            if (Array.isArray(arr)) supportingImages = arr.filter((u) => typeof u === 'string' && u.length > 0);
+          }
+        } catch {
+          supportingImages = [];
+        }
+        const { supporting_images_json: _ignored, ...rest } = q;
+        return { ...rest, supporting_images: supportingImages };
+      });
 
       const elapsedSec = Math.floor((Date.now() - new Date(attempt.start_time).getTime()) / 1000);
       const totalDurationSec = (Number(exam.duration_minutes) || 60) * 60;
@@ -2941,10 +4747,12 @@ async function createApp() {
         };
       }
 
+      const globalCalcEnabled = getSetting('student_calculator_enabled', 'true') !== 'false';
       res.json({
         attempt_id: attempt.id,
         remaining_seconds: remainingSeconds,
-        questions: rawQuestions,
+        calculator_enabled: globalCalcEnabled && exam.calculator_enabled !== 0,
+        questions: safeQuestions,
         saved_answers: savedAnswers,
       });
     } catch (err: any) {
@@ -2953,13 +4761,26 @@ async function createApp() {
   });
 
   app.post('/api/attempts/answer', requireAuth, (req: AuthedRequest, res) => {
-    const { attempt_id, question_id, selected_option, is_marked_for_review, is_visited } = req.body || {};
+    const { attempt_id, exam_id, question_id, selected_option, is_marked_for_review, is_visited } = req.body || {};
     if (!attempt_id || !question_id) {
       res.status(400).json({ error: 'attempt_id and question_id required' });
       return;
     }
 
-    const attempt = dbGet<any>('SELECT * FROM exam_attempts WHERE id = ?', [attempt_id]);
+    let attempt = dbGet<any>('SELECT * FROM exam_attempts WHERE id = ?', [attempt_id]);
+    if (!attempt && exam_id && req.auth?.id) {
+      const existingExam = dbGet<any>('SELECT id FROM exams WHERE id = ?', [String(exam_id)]);
+      if (existingExam) {
+        const recNow = new Date().toISOString();
+        dbRun(
+          `INSERT OR IGNORE INTO exam_attempts (id, exam_id, student_id, status, start_time, tab_switches, created_at)
+           VALUES (?, ?, ?, 'in_progress', ?, 0, ?)`,
+          [attempt_id, String(exam_id), req.auth.id, recNow, recNow]
+        );
+        persistDbImmediate();
+        attempt = dbGet<any>('SELECT * FROM exam_attempts WHERE id = ?', [attempt_id]);
+      }
+    }
     if (!attempt) {
       res.status(404).json({ error: 'Exam attempt not found' });
       return;
@@ -3033,7 +4854,21 @@ async function createApp() {
   app.post('/api/attempts/:attemptId/submit', requireAuth, (req: AuthedRequest, res) => {
     try {
       const attemptId = String(req.params.attemptId);
-      const attempt = dbGet<any>('SELECT * FROM exam_attempts WHERE id = ?', [attemptId]);
+      const bodyExamId = typeof req.body?.exam_id === 'string' ? req.body.exam_id.trim() : '';
+      const clientAnswers: any[] = Array.isArray(req.body?.answers) ? req.body.answers : [];
+
+      let attempt = dbGet<any>('SELECT * FROM exam_attempts WHERE id = ?', [attemptId]);
+      if (!attempt && bodyExamId && req.auth?.id) {
+        const recoveryExam = dbGet<any>('SELECT id FROM exams WHERE id = ?', [bodyExamId]);
+        if (recoveryExam) {
+          const recNow = new Date().toISOString();
+          dbRun(
+            'INSERT INTO exam_attempts (id, exam_id, student_id, status, start_time, tab_switches, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)',
+            [attemptId, bodyExamId, req.auth.id, 'in_progress', recNow, recNow]
+          );
+          attempt = dbGet<any>('SELECT * FROM exam_attempts WHERE id = ?', [attemptId]);
+        }
+      }
       if (!attempt) {
         res.status(404).json({ error: 'Attempt not found' });
         return;
@@ -3047,6 +4882,36 @@ async function createApp() {
       if (existingResult) {
         res.json({ result: existingResult });
         return;
+      }
+
+      // Sync any answers from the client backup snapshot that may have missed an individual save during a network drop
+      if (clientAnswers.length > 0) {
+        const ansNow = new Date().toISOString();
+        for (const item of clientAnswers) {
+          const qId = String(item?.question_id || '').trim();
+          if (!qId) continue;
+          const opt = item?.selected_option ? String(item.selected_option).trim().toUpperCase() : null;
+          const safeOpt = opt && ['A', 'B', 'C', 'D'].includes(opt) ? opt : null;
+          const isMarked = item?.is_marked_for_review ? 1 : 0;
+          const isVisited = item?.is_visited !== false ? 1 : 0;
+          const existingAns = dbGet<{ id: string }>(
+            'SELECT id FROM answers WHERE attempt_id = ? AND question_id = ?',
+            [attemptId, qId]
+          );
+          if (existingAns) {
+            if (safeOpt !== null) {
+              dbRun(
+                'UPDATE answers SET selected_option = ?, is_marked_for_review = ?, is_visited = ?, updated_at = ? WHERE id = ?',
+                [safeOpt, isMarked, isVisited, ansNow, existingAns.id]
+              );
+            }
+          } else {
+            dbRun(
+              'INSERT INTO answers (id, attempt_id, question_id, selected_option, is_marked_for_review, is_visited, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              [makeId('ans'), attemptId, qId, safeOpt, isMarked, isVisited, ansNow]
+            );
+          }
+        }
       }
 
       const exam = dbGet<any>('SELECT * FROM exams WHERE id = ?', [attempt.exam_id]);
@@ -3070,17 +4935,25 @@ async function createApp() {
       let negativeDeducted = 0;
       let totalMaxMarks = 0;
 
+      let hasPendingKey = false;
       for (const q of examQuestions) {
         const qMarks = Number(q.marks) || 1;
         const qNeg = Number(q.negative_marks ?? exam?.negative_marks ?? 0.25);
         totalMaxMarks += qMarks;
         const ans = answerMap.get(q.id);
         const selected = ans?.selected_option ? String(ans.selected_option).trim().toUpperCase() : null;
+        const officialKey = String(q.correct_answer || '').trim().toUpperCase();
+        if (!['A', 'B', 'C', 'D'].includes(officialKey)) {
+          hasPendingKey = true;
+        }
         if (!selected) {
           unanswered++;
         } else {
           attempted++;
-          if (selected === String(q.correct_answer).trim().toUpperCase()) {
+          if (!['A', 'B', 'C', 'D'].includes(officialKey)) {
+            continue;
+          }
+          if (selected === officialKey) {
             correct++;
             marksObtained += qMarks;
           } else {
@@ -3101,7 +4974,7 @@ async function createApp() {
       dbRun("UPDATE exam_attempts SET status = 'completed', end_time = ? WHERE id = ?", [now, attemptId]);
 
       const isPublished =
-        exam?.results_published === 0 || getSetting('show_result_immediately', 'true') === 'false' ? 0 : 1;
+        hasPendingKey || exam?.results_published === 0 || getSetting('show_result_immediately', 'true') === 'false' ? 0 : 1;
 
       const resultId = makeId('res');
       dbRun(
@@ -3124,6 +4997,7 @@ async function createApp() {
       allExamRes.forEach((r, idx) => {
         dbRun('UPDATE results SET rank = ? WHERE id = ?', [idx + 1, r.id]);
       });
+      persistDbImmediate();
 
       const fullResult = dbGet<any>(
         `SELECT r.*, e.name as exam_name, u.name as student_name, u.roll_number, u.email as student_email
@@ -3135,6 +5009,7 @@ async function createApp() {
       );
       res.json({ result: fullResult });
     } catch (err: any) {
+      console.error('[Submit Exam Error]', err);
       res.status(500).json({ error: err.message || 'Failed to submit exam' });
     }
   });
@@ -3279,6 +5154,14 @@ async function createApp() {
         option_d_en: q.option_d_en,
         option_d_hi: q.option_d_hi,
         image_url: q.image_url,
+        supporting_images: (() => {
+          try {
+            const arr = q.supporting_images_json ? JSON.parse(q.supporting_images_json) : [];
+            return Array.isArray(arr) ? arr.filter((u) => typeof u === 'string' && u.length > 0) : [];
+          } catch {
+            return [];
+          }
+        })(),
         option_a_image_url: q.option_a_image_url,
         option_b_image_url: q.option_b_image_url,
         option_c_image_url: q.option_c_image_url,
@@ -3409,6 +5292,203 @@ async function createApp() {
     res.json({ success: true, enabled });
   });
 
+  app.post('/api/settings/calculator', requireAdmin, (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    setSetting('student_calculator_enabled', enabled ? 'true' : 'false');
+    persistDbImmediate();
+    res.json({ success: true, enabled });
+  });
+
+  app.post('/api/settings/quick-access', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    if (typeof body.quick_4field_reg_enabled === 'boolean') {
+      setSetting('quick_4field_reg_enabled', body.quick_4field_reg_enabled ? 'true' : 'false');
+    }
+    if (typeof body.student_approval_required === 'boolean') {
+      setSetting('student_approval_required', body.student_approval_required ? 'true' : 'false');
+    }
+    persistDbImmediate();
+    res.json({
+      success: true,
+      quick_4field_reg_enabled: getSetting('quick_4field_reg_enabled', 'false') === 'true',
+      student_approval_required: getSetting('student_approval_required', 'true') !== 'false',
+    });
+  });
+
+  app.post('/api/auth/quick-access', authRateLimiter, (req, res) => {
+    try {
+      if (getSetting('quick_4field_reg_enabled', 'false') !== 'true') {
+        res.status(403).json({ error: 'Quick registration & login is currently disabled.' });
+        return;
+      }
+
+      if (getSetting('allow_student_registration', 'true') === 'false') {
+        res.status(403).json({ error: 'New registrations are currently closed.' });
+        return;
+      }
+
+      const cleanName = String(req.body?.name || '').trim();
+      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+      const rawMobile = String(req.body?.mobile || '').trim();
+      const mobileDigits = rawMobile.replace(/\D/g, '');
+      const mobileTail = mobileDigits.slice(-10);
+      const cleanTargetExam = String(req.body?.target_exam || '').trim().slice(0, 160);
+
+      if (cleanName.length < 2 || cleanName.length > 120) {
+        res.status(400).json({ error: 'Please enter your full name (at least 2 characters).' });
+        return;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (mobileDigits.length < 10 || mobileDigits.length > 15) {
+        res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+        return;
+      }
+      if (!cleanTargetExam) {
+        res.status(400).json({ error: 'Please select your target exam.' });
+        return;
+      }
+
+      if (isApprovedAdminEmail(cleanEmail)) {
+        res.status(403).json({ error: 'Please use the standard administrator sign-in.' });
+        return;
+      }
+
+      const existingEmail = dbGet<any>('SELECT id, status FROM users WHERE LOWER(email) = LOWER(?)', [cleanEmail]);
+      if (existingEmail) {
+        res.status(409).json({
+          error: 'This email address is already registered. Please use Quick Login with your Name and Mobile Number.',
+        });
+        return;
+      }
+
+      const allMobileUsers = dbAll<{ id: string; mobile: string | null }>(
+        "SELECT id, mobile FROM users WHERE mobile IS NOT NULL AND TRIM(mobile) != ''"
+      );
+      const duplicateMobile = allMobileUsers.find((u) => {
+        const d = String(u.mobile || '').replace(/\D/g, '');
+        return d.length >= 10 && d.slice(-10) === mobileTail;
+      });
+      if (duplicateMobile) {
+        res.status(409).json({
+          error: 'This mobile number is already registered. Please use Quick Login with your Name and Mobile Number.',
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const needsApproval = getSetting('student_approval_required', 'true') !== 'false';
+      const newId = makeId('usr');
+      const roll = generateUniqueRollNumber();
+      const gateToken = `GATE-${roll.replace(/[^0-9]/g, '').slice(-6) || '100001'}`;
+      const status = needsApproval ? 'pending' : 'active';
+
+      dbRun(
+        `INSERT INTO users (id, name, email, mobile, roll_number, password_hash, role, status, target_exam, assigned_exam_id, admit_card_enabled, email_verified, entry_token, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, NULL, 'student', ?, ?, NULL, 1, 1, ?, ?, ?)`,
+        [newId, cleanName, cleanEmail, mobileTail, roll, status, cleanTargetExam, gateToken, now, now]
+      );
+      persistDbImmediate();
+      const created = dbGet<any>('SELECT * FROM users WHERE id = ?', [newId]);
+
+      if (needsApproval) {
+        res.json({
+          pending_approval: true,
+          user: sanitizeUser(created),
+          message: 'Registration submitted! Once approved, sign in from Quick Login using your Name and Mobile Number.',
+        });
+        return;
+      }
+
+      const token = signToken({
+        id: created.id,
+        email: created.email,
+        role: 'student',
+        name: created.name,
+      });
+      res.json({
+        user: sanitizeUser(created),
+        token,
+        is_returning: false,
+        pending_approval: false,
+        message: 'Profile created and signed in successfully!',
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Unable to process your request.' });
+    }
+  });
+
+  app.post('/api/auth/quick-login', authRateLimiter, (req, res) => {
+    try {
+      if (getSetting('quick_4field_reg_enabled', 'false') !== 'true') {
+        res.status(403).json({ error: 'Quick login is currently disabled.' });
+        return;
+      }
+
+      const cleanName = String(req.body?.name || '').trim();
+      const rawMobile = String(req.body?.mobile || '').trim();
+      const mobileDigits = rawMobile.replace(/\D/g, '');
+      const mobileTail = mobileDigits.slice(-10);
+
+      if (cleanName.length < 2 || cleanName.length > 120) {
+        res.status(400).json({ error: 'Please enter your registered full name.' });
+        return;
+      }
+      if (mobileDigits.length < 10 || mobileDigits.length > 15) {
+        res.status(400).json({ error: 'Please enter your registered 10-digit mobile number.' });
+        return;
+      }
+
+      const candidates = dbAll<any>(
+        "SELECT * FROM users WHERE role = 'student' AND LOWER(TRIM(name)) = LOWER(?)",
+        [cleanName]
+      );
+      const matched = candidates.find((u) => {
+        if (isApprovedAdminEmail(u.email)) return false;
+        const storedDigits = String(u.mobile || '').replace(/\D/g, '');
+        return storedDigits.length >= 10 && storedDigits.slice(-10) === mobileTail;
+      });
+
+      if (!matched) {
+        res.status(401).json({
+          error: 'No student account found with this name and mobile number. Please register first.',
+        });
+        return;
+      }
+
+      if (matched.status === 'inactive') {
+        res.status(403).json({ error: 'Your account has been deactivated by the center.' });
+        return;
+      }
+
+      if (matched.status === 'pending') {
+        res.json({
+          pending_approval: true,
+          message: 'Your profile is awaiting approval from the center. Please try again after approval.',
+        });
+        return;
+      }
+
+      const token = signToken({
+        id: matched.id,
+        email: matched.email,
+        role: 'student',
+        name: matched.name,
+      });
+      res.json({
+        user: sanitizeUser(matched),
+        token,
+        is_returning: true,
+        pending_approval: false,
+        message: 'Welcome back! Signed in successfully.',
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Unable to sign in.' });
+    }
+  });
+
   // -------------------- SUBJECTS & TOPICS --------------------
   app.get('/api/subjects', requireAuth, (_req, res) => {
     const rows = dbAll<any>(
@@ -3530,7 +5610,7 @@ async function createApp() {
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rows = dbAll(
+    const rows = dbAll<any>(
       `SELECT q.*, s.name as subject_name, t.name as topic_name
        FROM questions q
        LEFT JOIN subjects s ON q.subject_id = s.id
@@ -3538,7 +5618,18 @@ async function createApp() {
        ${where}
        ORDER BY q.created_at DESC`,
       params
-    );
+    ).map((r) => {
+      let supporting_images: string[] = [];
+      if (r.supporting_images_json) {
+        try {
+          const parsed = JSON.parse(r.supporting_images_json);
+          if (Array.isArray(parsed)) supporting_images = parsed;
+        } catch {
+          supporting_images = [];
+        }
+      }
+      return { ...r, supporting_images };
+    });
     res.json(rows);
   });
 
@@ -3549,6 +5640,7 @@ async function createApp() {
     const resolvedOptBImg = persistOrSanitizeBulkImageUrl(b.option_b_image_url, true);
     const resolvedOptCImg = persistOrSanitizeBulkImageUrl(b.option_c_image_url, true);
     const resolvedOptDImg = persistOrSanitizeBulkImageUrl(b.option_d_image_url, true);
+    const resolvedSolImg = persistOrSanitizeBulkImageUrl(b.solution_image_url, true);
     const sub = findOrCreateSubject(b.subject_name, undefined, b.subject_id);
     const id = makeId('q');
     const now = new Date().toISOString();
@@ -3559,27 +5651,74 @@ async function createApp() {
         option_a_en, option_a_hi, option_b_en, option_b_hi,
         option_c_en, option_c_hi, option_d_en, option_d_hi,
         option_a_image_url, option_b_image_url, option_c_image_url, option_d_image_url,
-        image_url, has_diagram, correct_answer, difficulty, marks, negative_marks,
+        image_url, solution_image_url,
+        image_drive_file_id, option_a_drive_file_id, option_b_drive_file_id,
+        option_c_drive_file_id, option_d_drive_file_id, solution_drive_file_id,
+        has_diagram, correct_answer, difficulty, marks, negative_marks,
         explanation, explanation_en, explanation_hi, source_type, verification_status,
-        source_exam, source_year, language_mode, exam_category, pyq_year, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        source_exam, source_year, language_mode, exam_category, pyq_year, shift,
+        source_document_id, original_filename, source_document_drive_id, source_page_number,
+        question_origin_category, exam_pattern_id, translation_status, parent_question_id,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id, b.question_id_code || getNextQuestionCode(), sub.id, b.topic_id || null,
         b.question_en || b.question_hi || '', b.question_hi || '',
         b.option_a_en || '', b.option_a_hi || '', b.option_b_en || '', b.option_b_hi || '',
         b.option_c_en || '', b.option_c_hi || '', b.option_d_en || '', b.option_d_hi || '',
         resolvedOptAImg, resolvedOptBImg, resolvedOptCImg, resolvedOptDImg,
-        resolvedImgUrl, (resolvedImgUrl || resolvedOptAImg || resolvedOptBImg || resolvedOptCImg || resolvedOptDImg) ? 1 : 0,
+        resolvedImgUrl, resolvedSolImg,
+        b.image_drive_file_id || null, b.option_a_drive_file_id || null, b.option_b_drive_file_id || null,
+        b.option_c_drive_file_id || null, b.option_d_drive_file_id || null, b.solution_drive_file_id || null,
+        (resolvedImgUrl || resolvedOptAImg || resolvedOptBImg || resolvedOptCImg || resolvedOptDImg || resolvedSolImg) ? 1 : 0,
         normalizeAnswerLetter(b.correct_answer) || 'A',
         b.difficulty || 'medium', Number(b.marks) || 1, Number(b.negative_marks ?? 0.25),
         b.explanation || b.explanation_en || '', b.explanation_en || b.explanation || '', b.explanation_hi || '',
         b.source_type || 'manual', b.verification_status || 'admin_verified',
         b.source_exam || b.exam_category || null, b.source_year || b.pyq_year || null,
-        b.language_mode || 'bilingual', b.exam_category || b.source_exam || null, b.pyq_year || b.source_year || null, now,
+        b.language_mode || 'bilingual', b.exam_category || b.source_exam || null, b.pyq_year || b.source_year || null,
+        b.shift || null,
+        b.source_document_id || null, b.original_filename || null, b.source_document_drive_id || null,
+        b.source_page_number !== undefined && b.source_page_number !== null ? Number(b.source_page_number) : null,
+        b.question_origin_category || 'original_pyq', b.exam_pattern_id || null,
+        b.translation_status || 'native_bilingual', b.parent_question_id || null,
+        now,
       ]
     );
     persistDbImmediate();
-    res.status(201).json(dbGet('SELECT q.*, s.name as subject_name FROM questions q LEFT JOIN subjects s ON q.subject_id = s.id WHERE q.id = ?', [id]));
+    let vaultInfo: { folder: any; file: any; question_ids?: string[] } | null = null;
+    if (b.folder_id || b.folder_name || b.file_id || b.file_name || b.source_exam || b.exam_category) {
+      vaultInfo = autoOrganizeIntoVault({
+        questionIds: [id],
+        folderId: b.folder_id || null,
+        folderName: b.folder_name || null,
+        fileId: b.file_id || null,
+        fileName: b.file_name || null,
+        sourceType: b.source_type || 'manual',
+        sourceExam: b.source_exam || b.exam_category || null,
+        sourceYear: b.source_year || b.pyq_year || null,
+        examDate: b.exam_date || null,
+        shift: b.shift || null,
+        tier: b.tier || null,
+        languageMode: b.language_mode || 'bilingual',
+      });
+      persistDbImmediate();
+    }
+    const createdQ = dbGet<any>('SELECT q.*, s.name as subject_name FROM questions q LEFT JOIN subjects s ON q.subject_id = s.id WHERE q.id = ?', [id]);
+    const linkedVaultExam = vaultInfo?.file?.published_exam_id
+      ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [vaultInfo.file.published_exam_id])
+      : null;
+    res.status(201).json(
+      vaultInfo
+        ? {
+            ...createdQ,
+            vault_folder: vaultInfo.folder,
+            vault_file: vaultInfo.file,
+            vault_exam: linkedVaultExam,
+            vault_question_ids: vaultInfo.question_ids || [],
+          }
+        : createdQ
+    );
   });
 
   app.put('/api/questions/:id', requireAdmin, (req, res) => {
@@ -3595,14 +5734,19 @@ async function createApp() {
     const resolvedOptBImg = b.option_b_image_url !== undefined ? persistOrSanitizeBulkImageUrl(b.option_b_image_url, true) : existing.option_b_image_url;
     const resolvedOptCImg = b.option_c_image_url !== undefined ? persistOrSanitizeBulkImageUrl(b.option_c_image_url, true) : existing.option_c_image_url;
     const resolvedOptDImg = b.option_d_image_url !== undefined ? persistOrSanitizeBulkImageUrl(b.option_d_image_url, true) : existing.option_d_image_url;
+    const resolvedSolImg = b.solution_image_url !== undefined ? persistOrSanitizeBulkImageUrl(b.solution_image_url, true) : existing.solution_image_url;
     dbRun(
       `UPDATE questions SET
         subject_id = ?, topic_id = ?, question_en = ?, question_hi = ?,
         option_a_en = ?, option_a_hi = ?, option_b_en = ?, option_b_hi = ?,
         option_c_en = ?, option_c_hi = ?, option_d_en = ?, option_d_hi = ?,
         option_a_image_url = ?, option_b_image_url = ?, option_c_image_url = ?, option_d_image_url = ?,
-        image_url = ?, has_diagram = ?, correct_answer = ?, difficulty = ?, marks = ?, negative_marks = ?,
-        explanation = ?, explanation_en = ?, explanation_hi = ?, language_mode = ?
+        image_url = ?, solution_image_url = ?,
+        image_drive_file_id = ?, option_a_drive_file_id = ?, option_b_drive_file_id = ?,
+        option_c_drive_file_id = ?, option_d_drive_file_id = ?, solution_drive_file_id = ?,
+        has_diagram = ?, correct_answer = ?, difficulty = ?, marks = ?, negative_marks = ?,
+        explanation = ?, explanation_en = ?, explanation_hi = ?, language_mode = ?,
+        exam_pattern_id = ?, question_origin_category = ?
       WHERE id = ?`,
       [
         b.subject_id ?? existing.subject_id,
@@ -3618,7 +5762,14 @@ async function createApp() {
         resolvedOptCImg,
         resolvedOptDImg,
         resolvedImageUrl,
-        (resolvedImageUrl || resolvedOptAImg || resolvedOptBImg || resolvedOptCImg || resolvedOptDImg) ? 1 : 0,
+        resolvedSolImg,
+        b.image_drive_file_id !== undefined ? b.image_drive_file_id : existing.image_drive_file_id,
+        b.option_a_drive_file_id !== undefined ? b.option_a_drive_file_id : existing.option_a_drive_file_id,
+        b.option_b_drive_file_id !== undefined ? b.option_b_drive_file_id : existing.option_b_drive_file_id,
+        b.option_c_drive_file_id !== undefined ? b.option_c_drive_file_id : existing.option_c_drive_file_id,
+        b.option_d_drive_file_id !== undefined ? b.option_d_drive_file_id : existing.option_d_drive_file_id,
+        b.solution_drive_file_id !== undefined ? b.solution_drive_file_id : existing.solution_drive_file_id,
+        (resolvedImageUrl || resolvedOptAImg || resolvedOptBImg || resolvedOptCImg || resolvedOptDImg || resolvedSolImg) ? 1 : 0,
         b.correct_answer ? normalizeAnswerLetter(b.correct_answer) : existing.correct_answer,
         b.difficulty ?? existing.difficulty,
         Number(b.marks ?? existing.marks),
@@ -3627,6 +5778,8 @@ async function createApp() {
         b.explanation_en ?? b.explanation ?? existing.explanation_en,
         b.explanation_hi ?? existing.explanation_hi,
         b.language_mode ?? existing.language_mode,
+        b.exam_pattern_id !== undefined ? b.exam_pattern_id : existing.exam_pattern_id,
+        b.question_origin_category !== undefined ? b.question_origin_category : existing.question_origin_category,
         id,
       ]
     );
@@ -3636,6 +5789,7 @@ async function createApp() {
 
   app.delete('/api/questions/:id', requireAdmin, (req, res) => {
     const id = String(req.params.id);
+    dbRun('DELETE FROM question_file_items WHERE question_id = ?', [id]);
     dbRun('DELETE FROM exam_questions WHERE question_id = ?', [id]);
     dbRun('DELETE FROM questions WHERE id = ?', [id]);
     persistDbImmediate();
@@ -3645,6 +5799,7 @@ async function createApp() {
   app.post('/api/questions/batch-delete', requireAdmin, (req, res) => {
     const ids: string[] = Array.isArray(req.body?.question_ids) ? req.body.question_ids : [];
     ids.forEach((id) => {
+      dbRun('DELETE FROM question_file_items WHERE question_id = ?', [id]);
       dbRun('DELETE FROM exam_questions WHERE question_id = ?', [id]);
       dbRun('DELETE FROM questions WHERE id = ?', [id]);
     });
@@ -3688,6 +5843,18 @@ async function createApp() {
         source_exam,
         source_year,
         attach_existing,
+        folder_id,
+        folder_name,
+        file_id,
+        file_name,
+        original_filename,
+        shift,
+        exam_date,
+        tier,
+        total_marks,
+        publish_status,
+        start_datetime,
+        end_datetime,
       } = req.body || {};
       const inputRows: any[] = Array.isArray(rows) ? rows : [];
       if (inputRows.length === 0) {
@@ -3712,7 +5879,7 @@ async function createApp() {
       });
 
       const batchSeen = new Set<string>();
-      const shouldAttachExisting = attach_existing !== false && Boolean(exam_id);
+      const shouldAttachExisting = attach_existing !== false && Boolean(exam_id || file_id);
       let skippedDuplicatesCount = 0;
       let skippedInvalidCount = 0;
 
@@ -3751,9 +5918,16 @@ async function createApp() {
           dHi: optDHi,
         });
 
-        if (!qEn && !qHi) {
+        const writeImgToDisk = Boolean(commit);
+        const imgUrl = persistOrSanitizeBulkImageUrl(getRowField(m, ['image_url', 'image', 'diagram', 'diagram_url', 'question_image', 'question_image_url']), writeImgToDisk);
+        const optAImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_a_image_url', 'option a image url', 'opt_a_image', 'option_a_image', 'option a image', 'opt_a_img', 'option_a_img', 'opt a image', 'a_image', 'a_image_url']), writeImgToDisk);
+        const optBImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_b_image_url', 'option b image url', 'opt_b_image', 'option_b_image', 'option b image', 'opt_b_img', 'option_b_img', 'opt b image', 'b_image', 'b_image_url']), writeImgToDisk);
+        const optCImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_c_image_url', 'option c image url', 'opt_c_image', 'option_c_image', 'option c image', 'opt_c_img', 'option_c_img', 'opt c image', 'c_image', 'c_image_url']), writeImgToDisk);
+        const optDImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_d_image_url', 'option d image url', 'opt_d_image', 'option_d_image', 'option d image', 'opt_d_img', 'option_d_img', 'opt d image', 'd_image', 'd_image_url']), writeImgToDisk);
+
+        if (!qEn && !qHi && !imgUrl) {
           skippedInvalidCount++;
-          errors.push({ row: idx + 1, reason: 'Missing question text (supported headers: question_en, question, Question)' });
+          errors.push({ row: idx + 1, reason: 'Missing question text or question diagram (supported headers: question_en, question, image_url)' });
           return;
         }
         if (!ans) {
@@ -3765,7 +5939,8 @@ async function createApp() {
           return;
         }
 
-        const dedupKey = (qEn || qHi).toLowerCase();
+        const rawDedupText = (qEn || qHi).toLowerCase();
+        const dedupKey = rawDedupText || (imgUrl ? `__img__:${imgUrl.toLowerCase()}` : '');
         const rowSubName = getRowField(m, ['subject', 'subject_name', 'subject name', 'section', 'category', 'विषय']);
         const rowSubId = getRowField(m, ['subject_id', 'sub_id']);
         const sub = findOrCreateSubject(rowSubName, subject_id, rowSubId, Boolean(commit));
@@ -3778,27 +5953,20 @@ async function createApp() {
         const expEn = getRowField(m, ['explanation', 'explanation_en', 'solution', 'rationale', 'details', 'स्पष्टीकरण']);
         const expHi = getRowField(m, ['explanation_hi', 'solution_hi']);
 
-        const writeImgToDisk = Boolean(commit);
-        const imgUrl = persistOrSanitizeBulkImageUrl(getRowField(m, ['image_url', 'image', 'diagram', 'diagram_url']), writeImgToDisk);
-        const optAImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_a_image_url', 'opt_a_image', 'option_a_image', 'opt_a_img']), writeImgToDisk);
-        const optBImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_b_image_url', 'opt_b_image', 'option_b_image', 'opt_b_img']), writeImgToDisk);
-        const optCImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_c_image_url', 'opt_c_image', 'option_c_image', 'opt_c_img']), writeImgToDisk);
-        const optDImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_d_image_url', 'opt_d_image', 'option_d_image', 'opt_d_img']), writeImgToDisk);
-
         const item = {
           rowIndex: idx,
           subId: sub.id,
           subjectName: sub.name,
           topicName: getRowField(m, ['topic', 'topic_name', 'topic name', 'chapter', 'subtopic']),
-          question_en: qEn || qHi,
+          question_en: qEn || qHi || '',
           question_hi: qHi,
-          option_a_en: optA || optAHi || 'Option A',
+          option_a_en: optA || optAHi || (optAImg ? '' : 'Option A'),
           option_a_hi: optAHi,
-          option_b_en: optB || optBHi || 'Option B',
+          option_b_en: optB || optBHi || (optBImg ? '' : 'Option B'),
           option_b_hi: optBHi,
-          option_c_en: optC || optCHi || 'Option C',
+          option_c_en: optC || optCHi || (optCImg ? '' : 'Option C'),
           option_c_hi: optCHi,
-          option_d_en: optD || optDHi || 'Option D',
+          option_d_en: optD || optDHi || (optDImg ? '' : 'Option D'),
           option_d_hi: optDHi,
           image_url: imgUrl,
           option_a_image_url: optAImg,
@@ -3817,8 +5985,8 @@ async function createApp() {
           valid: true,
         };
 
-        const existingId = existingMap.get(dedupKey);
-        if (existingId || batchSeen.has(dedupKey)) {
+        const existingId = dedupKey ? existingMap.get(dedupKey) : undefined;
+        if (dedupKey && (existingId || batchSeen.has(dedupKey))) {
           skippedDuplicatesCount++;
           item.is_duplicate = true;
           preview.push(item);
@@ -3835,7 +6003,7 @@ async function createApp() {
           return;
         }
 
-        batchSeen.add(dedupKey);
+        if (dedupKey) batchSeen.add(dedupKey);
         if (!subCounts.has(sub.id)) {
           subCounts.set(sub.id, { subject_id: sub.id, subject_name: sub.name, count: 0 });
         }
@@ -3859,12 +6027,9 @@ async function createApp() {
 
         db.run('BEGIN TRANSACTION');
         try {
-          let currentTotalQ = dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM questions')?.cnt || 0;
-
           validItems.forEach((item) => {
-            currentTotalQ++;
             const qId = makeId('q');
-            const qCode = `BDC-Q${String(currentTotalQ).padStart(4, '0')}`;
+            const qCode = getNextQuestionCode();
             const topId = findOrCreateTopic(item.subId, item.topicName);
             db.run(
               `INSERT INTO questions (
@@ -3873,8 +6038,8 @@ async function createApp() {
                 option_c_en, option_c_hi, option_d_en, option_d_hi,
                 image_url, option_a_image_url, option_b_image_url, option_c_image_url, option_d_image_url, has_diagram,
                 correct_answer, difficulty, marks, negative_marks, explanation, explanation_en, explanation_hi,
-                source_type, verification_status, source_exam, source_year, language_mode, exam_category, pyq_year, created_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin_verified', ?, ?, ?, ?, ?, ?)`,
+                source_type, verification_status, source_exam, source_year, language_mode, exam_category, pyq_year, shift, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admin_verified', ?, ?, ?, ?, ?, ?, ?)`,
               [
                 qId, qCode, item.subId, topId, item.question_en, item.question_hi,
                 item.option_a_en, item.option_a_hi, item.option_b_en, item.option_b_hi,
@@ -3884,7 +6049,7 @@ async function createApp() {
                 item.correct_answer, item.difficulty, item.marks, item.negative_marks,
                 item.explanation, item.explanation_en, item.explanation_hi,
                 source_type || 'manual', source_exam || null, source_year || null,
-                language_mode || 'bilingual', source_exam || null, source_year || null, now,
+                language_mode || 'bilingual', source_exam || null, source_year || null, shift || null, now,
               ]
             );
             importedIds.push(qId);
@@ -3900,7 +6065,7 @@ async function createApp() {
             }
           });
 
-          // If attaching to an exam, also link matched existing questions from bank instead of leaving exam empty
+          // If attaching to an exam or Vault file, also link matched existing questions from bank instead of leaving it empty
           if (exam_id && attach_existing !== false) {
             for (const match of existingMatches) {
               if (!existingExamQIds.has(match.existingId)) {
@@ -3915,6 +6080,19 @@ async function createApp() {
                 attachedExistingCount++;
               }
             }
+          } else if (file_id && attach_existing !== false) {
+            const existingFileQIds = new Set(
+              dbAll<{ question_id: string }>('SELECT question_id FROM question_file_items WHERE file_id = ?', [file_id]).map(
+                (r) => r.question_id
+              )
+            );
+            for (const match of existingMatches) {
+              if (!existingFileQIds.has(match.existingId)) {
+                existingFileQIds.add(match.existingId);
+                importedIds.push(match.existingId);
+                attachedExistingCount++;
+              }
+            }
           }
 
           if (exam_id) {
@@ -3925,7 +6103,8 @@ async function createApp() {
               [exam_id]
             );
             const newCount = agg?.c || 0;
-            const newMarks = agg?.m || newCount;
+            const explicitBulkTotal = Number(total_marks) > 0 ? Number(total_marks) : null;
+            const newMarks = explicitBulkTotal ?? (agg?.m || newCount);
             db.run('UPDATE exams SET total_questions = ?, total_marks = ? WHERE id = ?', [newCount, newMarks, exam_id]);
           }
 
@@ -3958,6 +6137,45 @@ async function createApp() {
 
       const importedQuestions = commit ? fetchQuestionsByIds(importedIds) : [];
       const updatedExam = exam_id ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [exam_id]) : null;
+      let vaultInfo: { folder: any; file: any; question_ids?: string[] } | null = null;
+      if (commit && importedIds.length > 0) {
+        vaultInfo = autoOrganizeIntoVault({
+          questionIds: importedIds,
+          folderId: folder_id || null,
+          folderName: folder_name || null,
+          fileId: file_id || null,
+          fileName: file_name || null,
+          originalFilename: original_filename || null,
+          sourceType: source_type || 'official_pyq',
+          sourceExam: source_exam || updatedExam?.exam_category || updatedExam?.name || null,
+          sourceYear: source_year || null,
+          examDate: exam_date || null,
+          shift: shift || null,
+          tier: tier || null,
+          languageMode: language_mode || 'bilingual',
+          linkedExamId: exam_id || null,
+          totalMarks: Number(total_marks) > 0 ? Number(total_marks) : null,
+          publishStatus: publish_status || null,
+          startDatetime: start_datetime || null,
+          endDatetime: end_datetime || null,
+        });
+        persistDbImmediate();
+      }
+
+      const rawResolvedExamObj =
+        updatedExam ||
+        (vaultInfo?.file?.published_exam_id
+          ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [vaultInfo.file.published_exam_id])
+          : null);
+      const resolvedExamObj = rawResolvedExamObj
+        ? {
+            ...rawResolvedExamObj,
+            question_ids: dbAll<{ question_id: string }>(
+              'SELECT question_id FROM exam_questions WHERE exam_id = ? ORDER BY order_index ASC, rowid ASC',
+              [rawResolvedExamObj.id]
+            ).map((r) => r.question_id),
+          }
+        : null;
 
       res.json({
         importedCount: commit ? importedIds.length : validItems.length,
@@ -3972,7 +6190,10 @@ async function createApp() {
         imported_question_ids: importedIds,
         matched_existing_ids: existingMatches.map((m) => m.existingId),
         questions: importedQuestions,
-        exam: updatedExam,
+        exam: resolvedExamObj,
+        vault_folder: vaultInfo?.folder || null,
+        vault_file: vaultInfo?.file || null,
+        vault_question_ids: vaultInfo?.question_ids || undefined,
         preview,
         errors,
         subject_breakdown: subjectBreakdown,
@@ -4015,29 +6236,36 @@ async function createApp() {
           const ans = normalizeAnswerLetter(rawAns, { a: optA, b: optB, c: optC, d: optD, aHi: optAHi, bHi: optBHi, cHi: optCHi, dHi: optDHi });
           const subName = getRowField(m, ['subject', 'subject_name', 'subject name', 'section', 'category']);
 
-          const imgUrl = persistOrSanitizeBulkImageUrl(getRowField(m, ['image_url', 'image', 'diagram', 'diagram_url']), false);
-          const optAImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_a_image_url', 'opt_a_image', 'option_a_image']), false);
-          const optBImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_b_image_url', 'opt_b_image', 'option_b_image']), false);
-          const optCImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_c_image_url', 'opt_c_image', 'option_c_image']), false);
-          const optDImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_d_image_url', 'opt_d_image', 'option_d_image']), false);
+          const imgUrl = persistOrSanitizeBulkImageUrl(getRowField(m, ['image_url', 'image', 'diagram', 'diagram_url', 'question_image', 'question_image_url']), false);
+          const optAImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_a_image_url', 'option a image url', 'opt_a_image', 'option_a_image', 'option a image', 'opt_a_img', 'option_a_img', 'a_image', 'a_image_url']), false);
+          const optBImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_b_image_url', 'option b image url', 'opt_b_image', 'option_b_image', 'option b image', 'opt_b_img', 'option_b_img', 'b_image', 'b_image_url']), false);
+          const optCImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_c_image_url', 'option c image url', 'opt_c_image', 'option_c_image', 'option c image', 'opt_c_img', 'option_c_img', 'c_image', 'c_image_url']), false);
+          const optDImg = persistOrSanitizeBulkImageUrl(getRowField(m, ['option_d_image_url', 'option d image url', 'opt_d_image', 'option_d_image', 'option d image', 'opt_d_img', 'option_d_img', 'd_image', 'd_image_url']), false);
 
           // Fast local organization for rows that already contain complete structured MCQ data (avoids timeouts on 100+ row files)
-          if (qEn && optA && optB && optC && optD && ans && (subName || targetSub)) {
+          const hasQContent = Boolean(qEn || qHi || imgUrl);
+          const hasAllOpts = Boolean(
+            (optA || optAHi || optAImg) &&
+            (optB || optBHi || optBImg) &&
+            (optC || optCHi || optCImg) &&
+            (optD || optDHi || optDImg)
+          );
+          if (hasQContent && hasAllOpts && ans && (subName || targetSub)) {
             usedFastStructuring = true;
             const resolvedSub = findOrCreateSubject(subName || targetSub);
             const diffRaw = getRowField(m, ['difficulty', 'level', 'difficulty_level']).toLowerCase();
             const expFull = getRowField(m, ['explanation', 'explanation_en', 'solution', 'rationale']);
             const expHi = getRowField(m, ['explanation_hi', 'solution_hi']);
             resolvedByIndex.set(i, {
-              question_en: qEn,
+              question_en: qEn || qHi || '',
               question_hi: qHi || '',
-              option_a_en: optA,
+              option_a_en: optA || optAHi || '',
               option_a_hi: optAHi || '',
-              option_b_en: optB,
+              option_b_en: optB || optBHi || '',
               option_b_hi: optBHi || '',
-              option_c_en: optC,
+              option_c_en: optC || optCHi || '',
               option_c_hi: optCHi || '',
-              option_d_en: optD,
+              option_d_en: optD || optDHi || '',
               option_d_hi: optDHi || '',
               correct_answer: ans,
               subject_id: resolvedSub.id,
@@ -4060,7 +6288,12 @@ async function createApp() {
           } else {
             // Strip large data:image blobs before sending to Gemini, stash them safely to reattach after Gemini responds
             const stripped = { ...orig };
-            for (const imgKey of ['image_url', 'image', 'diagram', 'diagram_url', 'option_a_image_url', 'option_b_image_url', 'option_c_image_url', 'option_d_image_url']) {
+            for (const imgKey of [
+              'image_url', 'image', 'diagram', 'diagram_url',
+              'option_a_image_url', 'option_b_image_url', 'option_c_image_url', 'option_d_image_url',
+              'opt_a_image', 'opt_b_image', 'opt_c_image', 'opt_d_image',
+              'option_a_image', 'option_b_image', 'option_c_image', 'option_d_image',
+            ]) {
               if (stripped[imgKey]) delete stripped[imgKey];
             }
             if (imgUrl) stripped.has_diagram = true;
@@ -4154,7 +6387,26 @@ async function createApp() {
 
   app.post('/api/questions/ai-save', requireAdmin, (req, res) => {
     try {
-      const { questions, exam_id, create_exam, source_type } = req.body || {};
+      const {
+        questions,
+        exam_id,
+        create_exam,
+        source_type,
+        folder_id,
+        folder_name,
+        file_id,
+        file_name,
+        original_filename,
+        source_exam,
+        source_year,
+        exam_date,
+        shift,
+        tier,
+        total_marks,
+        publish_status,
+        start_datetime,
+        end_datetime,
+      } = req.body || {};
       const qList: any[] = Array.isArray(questions) ? questions : [];
       const now = new Date().toISOString();
       const savedIds: string[] = [];
@@ -4170,14 +6422,23 @@ async function createApp() {
       let targetExamId = exam_id;
       let targetExamName = exam_id ? dbGet<{ name: string }>('SELECT name FROM exams WHERE id = ?', [exam_id])?.name : '';
       let examCreated = false;
+      const explicitExamTotalMarks = Number(create_exam?.total_marks ?? total_marks) > 0
+        ? Number(create_exam?.total_marks ?? total_marks)
+        : null;
 
       db.run('BEGIN TRANSACTION');
       try {
         let totalQ = dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM questions')?.cnt || 0;
         for (const q of qList) {
-          const key = String(q.question_en || q.question_hi || '').trim().toLowerCase();
-          if (!key) continue;
-          const dupId = existingMap.get(key);
+          const key = String(q.question_en || q.question_hi || q.image_url || '').trim().toLowerCase();
+          const hasAnyOpt = Boolean(
+            q.option_a_en || q.option_a_hi || q.option_a_image_url ||
+            q.option_b_en || q.option_b_hi || q.option_b_image_url ||
+            q.option_c_en || q.option_c_hi || q.option_c_image_url ||
+            q.option_d_en || q.option_d_hi || q.option_d_image_url
+          );
+          if (!key && !hasAnyOpt) continue;
+          const dupId = key ? existingMap.get(key) : undefined;
           if (dupId) {
             skippedDuplicates++;
             matchedExistingIds.push(dupId);
@@ -4185,7 +6446,7 @@ async function createApp() {
           }
           totalQ++;
           const qId = makeId('q');
-          existingMap.set(key, qId);
+          if (key) existingMap.set(key, qId);
           const sub = findOrCreateSubject(q.subject_name, undefined, q.subject_id);
           const topId = findOrCreateTopic(sub.id, q.topic_name);
           const imgUrl = persistOrSanitizeBulkImageUrl(q.image_url, true);
@@ -4204,7 +6465,7 @@ async function createApp() {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai_verified', 'bilingual', ?, ?, ?)`,
             [
               qId, `BDC-Q${String(totalQ).padStart(4, '0')}`, sub.id, topId,
-              q.question_en || q.question_hi, q.question_hi || '',
+              q.question_en || q.question_hi || '', q.question_hi || '',
               q.option_a_en || '', q.option_a_hi || '', q.option_b_en || '', q.option_b_hi || '',
               q.option_c_en || '', q.option_c_hi || '', q.option_d_en || '', q.option_d_hi || '',
               imgUrl, optAImg, optBImg, optCImg, optDImg,
@@ -4224,17 +6485,19 @@ async function createApp() {
           targetExamId = makeId('exam');
           targetExamName = create_exam.name || 'AI Generated CBT Assessment';
           db.run(
-            `INSERT INTO exams (id, name, description, duration_minutes, total_questions, total_marks, negative_marks, status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO exams (id, name, description, duration_minutes, total_questions, total_marks, negative_marks, start_datetime, end_datetime, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               targetExamId,
               targetExamName,
               create_exam.description || 'AI Organized Bilingual Exam',
               Number(create_exam.duration_minutes) || 60,
               examQuestionIds.length,
-              examQuestionIds.length * 2,
+              explicitExamTotalMarks ?? examQuestionIds.length * 2,
               Number(create_exam.negative_marks ?? 0.5),
-              create_exam.status || 'live',
+              create_exam.start_datetime || start_datetime || now,
+              create_exam.end_datetime || end_datetime || new Date(Date.now() + 365 * 86400000).toISOString(),
+              create_exam.status || publish_status || 'draft',
               now,
             ]
           );
@@ -4264,7 +6527,7 @@ async function createApp() {
           );
           db.run('UPDATE exams SET total_questions = ?, total_marks = ? WHERE id = ?', [
             agg?.c || 0,
-            agg?.m || 0,
+            explicitExamTotalMarks ?? (agg?.m || 0),
             targetExamId,
           ]);
         }
@@ -4279,18 +6542,57 @@ async function createApp() {
         throw txErr;
       }
 
-      const savedQuestions = fetchQuestionsByIds(savedIds);
-      const savedExam = targetExamId ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [targetExamId]) : null;
+      const allSavedQuestionIds = [...savedIds, ...matchedExistingIds];
+      const savedQuestions = fetchQuestionsByIds(allSavedQuestionIds);
+      const vaultInfo = allSavedQuestionIds.length > 0
+        ? autoOrganizeIntoVault({
+            questionIds: allSavedQuestionIds,
+            folderId: folder_id || null,
+            folderName: folder_name || null,
+            fileId: file_id || null,
+            fileName: file_name || null,
+            originalFilename: original_filename || null,
+            sourceType: source_type || 'ai_generated',
+            sourceExam: source_exam || qList[0]?.pyq_exam || create_exam?.name || null,
+            sourceYear: source_year || qList[0]?.pyq_year || null,
+            examDate: exam_date || null,
+            shift: shift || null,
+            tier: tier || null,
+            linkedExamId: targetExamId || null,
+            totalMarks: explicitExamTotalMarks,
+            publishStatus: create_exam?.status || publish_status || null,
+            startDatetime: create_exam?.start_datetime || start_datetime || null,
+            endDatetime: create_exam?.end_datetime || end_datetime || null,
+          })
+        : null;
+      if (vaultInfo) persistDbImmediate();
+      const rawSavedExam = targetExamId
+        ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [targetExamId])
+        : vaultInfo?.file?.published_exam_id
+        ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [vaultInfo.file.published_exam_id])
+        : null;
+      const savedExam = rawSavedExam
+        ? {
+            ...rawSavedExam,
+            question_ids: dbAll<{ question_id: string }>(
+              'SELECT question_id FROM exam_questions WHERE exam_id = ? ORDER BY order_index ASC, rowid ASC',
+              [rawSavedExam.id]
+            ).map((r) => r.question_id),
+          }
+        : null;
 
       res.json({
         saved_count: savedIds.length,
         skipped_duplicates: skippedDuplicates,
-        exam_id: targetExamId || null,
-        exam_name: targetExamName || null,
+        exam_id: targetExamId || vaultInfo?.file?.published_exam_id || null,
+        exam_name: targetExamName || savedExam?.name || null,
         exam_created: examCreated,
         exam: savedExam,
+        vault_folder: vaultInfo?.folder || null,
+        vault_file: vaultInfo?.file || null,
+        vault_question_ids: vaultInfo?.question_ids || undefined,
         questions: savedQuestions,
-        question_ids: [...savedIds, ...matchedExistingIds],
+        question_ids: allSavedQuestionIds,
         message: `Saved ${savedIds.length} new bilingual questions${matchedExistingIds.length && targetExamName ? ` (+ ${matchedExistingIds.length} linked from bank)` : ''}${targetExamName ? ` into "${targetExamName}"` : ''}.`,
       });
     } catch (err: any) {
@@ -4414,6 +6716,7 @@ async function createApp() {
     dbRun('DELETE FROM results WHERE student_id = ?', [id]);
     dbRun('DELETE FROM exam_attempts WHERE student_id = ?', [id]);
     dbRun("DELETE FROM users WHERE id = ? AND role = 'student'", [id]);
+    persistDbImmediate();
     res.json({ success: true });
   });
 
@@ -4543,12 +6846,31 @@ async function createApp() {
     res.json(rows.map(sanitizeUser));
   });
 
+  app.post('/api/students/approve-all', requireAdmin, (_req, res) => {
+    const pendingCount =
+      dbGet<{ c: number }>("SELECT COUNT(*) as c FROM users WHERE role = 'student' AND status = 'pending'")?.c || 0;
+    if (pendingCount === 0) {
+      res.json({ success: true, approved_count: 0, message: 'No pending student registrations to approve.' });
+      return;
+    }
+    dbRun("UPDATE users SET status = 'active', email_verified = 1, updated_at = ? WHERE role = 'student' AND status = 'pending'", [
+      new Date().toISOString(),
+    ]);
+    persistDbImmediate();
+    res.json({
+      success: true,
+      approved_count: pendingCount,
+      message: `Approved & activated ${pendingCount} pending student${pendingCount === 1 ? '' : 's'}!`,
+    });
+  });
+
   app.post('/api/students/:id/approve', requireAdmin, (req, res) => {
     const id = String(req.params.id);
     dbRun("UPDATE users SET status = 'active', email_verified = 1, updated_at = ? WHERE id = ?", [
       new Date().toISOString(),
       id,
     ]);
+    persistDbImmediate();
     res.json({ success: true, message: 'Candidate registration approved & activated!' });
   });
 
@@ -4842,16 +7164,24 @@ async function createApp() {
         return;
       }
 
+      const esc = (v: unknown) =>
+        String(v ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+
       const html = `
         <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; border: 1px solid #cbd5e1; border-radius: 12px; padding: 24px;">
           <h2 style="color: #0f172a; margin-top: 0;">Begusarai Digital Center • Official CBT Scorecard</h2>
-          <p>Dear <strong>${r.student_name}</strong> (Roll No: <strong>${r.roll_number}</strong>),</p>
-          <p>Your examination scorecard for <strong>${r.exam_name}</strong> is ready:</p>
+          <p>Dear <strong>${esc(r.student_name)}</strong> (Roll No: <strong>${esc(r.roll_number)}</strong>),</p>
+          <p>Your examination scorecard for <strong>${esc(r.exam_name)}</strong> is ready:</p>
           <table style="width: 100%; border-collapse: collapse; margin: 16px 0;">
-            <tr><td style="padding: 8px; border: 1px solid #e2e8f0;">Final Score</td><td style="padding: 8px; border: 1px solid #e2e8f0;"><strong>${r.final_score} / ${r.total_marks || r.total_questions}</strong></td></tr>
-            <tr><td style="padding: 8px; border: 1px solid #e2e8f0;">Percentage</td><td style="padding: 8px; border: 1px solid #e2e8f0;"><strong>${r.percentage}%</strong></td></tr>
-            <tr><td style="padding: 8px; border: 1px solid #e2e8f0;">Accuracy</td><td style="padding: 8px; border: 1px solid #e2e8f0;"><strong>${r.accuracy}%</strong></td></tr>
-            <tr><td style="padding: 8px; border: 1px solid #e2e8f0;">Merit Rank</td><td style="padding: 8px; border: 1px solid #e2e8f0;"><strong>#${r.rank}</strong></td></tr>
+            <tr><td style="padding: 8px; border: 1px solid #e2e8f0;">Final Score</td><td style="padding: 8px; border: 1px solid #e2e8f0;"><strong>${esc(r.final_score)} / ${esc(r.total_marks || r.total_questions)}</strong></td></tr>
+            <tr><td style="padding: 8px; border: 1px solid #e2e8f0;">Percentage</td><td style="padding: 8px; border: 1px solid #e2e8f0;"><strong>${esc(r.percentage)}%</strong></td></tr>
+            <tr><td style="padding: 8px; border: 1px solid #e2e8f0;">Accuracy</td><td style="padding: 8px; border: 1px solid #e2e8f0;"><strong>${esc(r.accuracy)}%</strong></td></tr>
+            <tr><td style="padding: 8px; border: 1px solid #e2e8f0;">Merit Rank</td><td style="padding: 8px; border: 1px solid #e2e8f0;"><strong>#${esc(r.rank)}</strong></td></tr>
           </table>
         </div>
       `;
@@ -4869,32 +7199,371 @@ async function createApp() {
     }
   });
 
+  function buildEmailSenderPoolSummary() {
+    refreshEmailSenderDailyQuotas();
+    const rows = dbAll<any>(
+      'SELECT * FROM email_senders ORDER BY is_primary DESC, is_enabled DESC, created_at ASC'
+    );
+    const senders = rows.map(sanitizeEmailSenderRow);
+    const activeSenders = senders.filter((s) => s.is_enabled);
+    const readySenders = senders.filter(
+      (s) => s.is_enabled && s.status === 'active' && s.has_password && s.remaining_today > 0
+    );
+    const totalCapacity = activeSenders.reduce((acc, s) => acc + s.daily_limit, 0);
+    const totalSent = activeSenders.reduce((acc, s) => acc + s.sent_today, 0);
+    const primary = readySenders[0] || activeSenders.find((s) => s.is_primary) || senders[0] || null;
+    return {
+      senders,
+      summary: {
+        total_senders: senders.length,
+        active_senders: activeSenders.length,
+        ready_senders: readySenders.length,
+        total_sent_today: totalSent,
+        total_capacity_today: totalCapacity,
+        remaining_today: Math.max(0, totalCapacity - totalSent),
+        active_primary_email: primary?.email || getSetting('smtp_user', '') || process.env.SMTP_USER || '',
+      },
+    };
+  }
+
   app.get('/api/gmail/status', requireAdmin, (_req, res) => {
-    const senderEmail = getSetting('smtp_user', 'rudrarock38@gmail.com');
-    const hasPass = Boolean(getSetting('smtp_pass', ''));
+    const { summary } = buildEmailSenderPoolSummary();
+    const legacyPass = Boolean(normalizeAppPassword(getSetting('smtp_pass', '') || process.env.SMTP_PASS || ''));
+    const senderEmail = summary.active_primary_email || getSetting('smtp_user', '') || process.env.SMTP_USER || '';
+    const hasPass = summary.ready_senders > 0 || (legacyPass && summary.total_senders === 0);
+    const secretsConfigured =
+      Boolean(String(process.env.SMTP_USER || '').trim() && normalizeAppPassword(process.env.SMTP_PASS)) ||
+      Boolean(String(process.env.SMTP_SENDERS_JSON || '').trim());
     res.json({
       connected: hasPass || Boolean(senderEmail),
+      has_smtp_password: hasPass,
+      secrets_configured: secretsConfigured,
       senderEmail,
       scope: 'https://www.googleapis.com/auth/gmail.send',
+      pool_summary: summary,
     });
   });
 
   app.get('/api/gmail/config', requireAdmin, (_req, res) => {
+    refreshEmailSenderDailyQuotas();
+    const primary = dbGet<any>('SELECT * FROM email_senders ORDER BY is_primary DESC, created_at ASC LIMIT 1');
     res.json({
-      smtp_host: getSetting('smtp_host', 'smtp.gmail.com'),
-      smtp_port: getSetting('smtp_port', '587'),
-      smtp_user: getSetting('smtp_user', 'rudrarock38@gmail.com'),
-      has_password: Boolean(getSetting('smtp_pass', '')),
+      smtp_host: primary?.smtp_host || getSetting('smtp_host', '') || process.env.SMTP_HOST || 'smtp.gmail.com',
+      smtp_port: String(primary?.smtp_port || getSetting('smtp_port', '') || process.env.SMTP_PORT || '587'),
+      smtp_user: primary?.email || getSetting('smtp_user', '') || process.env.SMTP_USER || '',
+      has_password: Boolean(normalizeAppPassword(primary?.app_password) || normalizeAppPassword(getSetting('smtp_pass', '') || process.env.SMTP_PASS || '')),
     });
   });
 
-  app.post('/api/gmail/config', requireAdmin, (req, res) => {
-    const { smtp_host, smtp_port, smtp_user, smtp_pass } = req.body || {};
-    if (smtp_host) setSetting('smtp_host', String(smtp_host));
-    if (smtp_port) setSetting('smtp_port', String(smtp_port));
-    if (smtp_user) setSetting('smtp_user', String(smtp_user));
-    if (smtp_pass && String(smtp_pass).trim()) setSetting('smtp_pass', String(smtp_pass).trim());
-    res.json({ success: true });
+  app.post('/api/gmail/config', requireAdmin, async (req, res) => {
+    try {
+      const { smtp_host, smtp_port, smtp_user, smtp_pass } = req.body || {};
+      const cleanHost = String(smtp_host || 'smtp.gmail.com').trim();
+      const cleanPort = parseInt(String(smtp_port || '587'), 10) || 587;
+      const cleanEmail = String(smtp_user || '').trim().toLowerCase();
+      const cleanPass = normalizeAppPassword(smtp_pass);
+
+      if (cleanEmail && cleanPass) {
+        const check = await verifySmtpTransporter({
+          host: cleanHost,
+          port: cleanPort,
+          email: cleanEmail,
+          pass: cleanPass,
+        });
+        if (!check.ok) {
+          res.status(400).json({ error: check.message });
+          return;
+        }
+      }
+
+      if (cleanHost) setSetting('smtp_host', cleanHost);
+      if (cleanPort) setSetting('smtp_port', String(cleanPort));
+      if (cleanEmail) setSetting('smtp_user', cleanEmail);
+      if (cleanPass) setSetting('smtp_pass', cleanPass);
+
+      // Sync into email_senders pool as primary sender
+      if (cleanEmail) {
+        const now = new Date().toISOString();
+        const today = getTodayIstDateStr();
+        const existing = dbGet<any>('SELECT * FROM email_senders WHERE LOWER(email) = LOWER(?)', [cleanEmail]);
+        if (existing) {
+          dbRun('UPDATE email_senders SET is_primary = 0 WHERE id != ?', [existing.id]);
+          dbRun(
+            `UPDATE email_senders
+             SET smtp_host = ?, smtp_port = ?, is_primary = 1, is_enabled = 1,
+                 app_password = CASE WHEN ? != '' THEN ? ELSE app_password END,
+                 status = CASE WHEN ? != '' THEN 'active' ELSE status END,
+                 last_error = CASE WHEN ? != '' THEN NULL ELSE last_error END,
+                 updated_at = ?
+             WHERE id = ?`,
+            [cleanHost, cleanPort, cleanPass, cleanPass, cleanPass, cleanPass, now, existing.id]
+          );
+        } else if (cleanPass) {
+          dbRun('UPDATE email_senders SET is_primary = 0', []);
+          dbRun(
+            `INSERT INTO email_senders
+             (id, label, email, app_password, smtp_host, smtp_port, daily_limit, sent_today, last_sent_date, is_primary, is_enabled, status, created_at, updated_at)
+             VALUES (?, 'Primary Sender', ?, ?, ?, ?, 480, 0, ?, 1, 1, 'active', ?, ?)`,
+            [makeId('snd'), cleanEmail, cleanPass, cleanHost, cleanPort, today, now, now]
+          );
+        }
+        persistDbImmediate();
+      }
+
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to save Gmail config' });
+    }
+  });
+
+  app.get('/api/gmail/senders', requireAdmin, (_req, res) => {
+    res.json(buildEmailSenderPoolSummary());
+  });
+
+  app.post('/api/gmail/senders', requireAdmin, async (req, res) => {
+    try {
+      const { id, label, email, app_password, smtp_host, smtp_port, daily_limit, is_primary, is_enabled } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Valid Gmail sender address is required.' });
+        return;
+      }
+
+      const cleanPass = normalizeAppPassword(app_password);
+      const cleanHost = String(smtp_host || 'smtp.gmail.com').trim() || 'smtp.gmail.com';
+      const cleanPort = Math.min(65535, Math.max(1, parseInt(String(smtp_port || '587'), 10) || 587));
+      const cleanLimit = Math.min(2000, Math.max(10, parseInt(String(daily_limit || '480'), 10) || 480));
+      const cleanLabel = String(label || '').trim();
+      const now = new Date().toISOString();
+      const today = getTodayIstDateStr();
+
+      const existing = id
+        ? dbGet<any>('SELECT * FROM email_senders WHERE id = ?', [String(id)])
+        : dbGet<any>('SELECT * FROM email_senders WHERE LOWER(email) = LOWER(?)', [cleanEmail]);
+
+      if (existing) {
+        const finalPass = cleanPass || normalizeAppPassword(existing.app_password);
+        if (!finalPass) {
+          res.status(400).json({ error: '16-digit Google App Password is required for this sender.' });
+          return;
+        }
+        const conflict = dbGet<any>('SELECT id FROM email_senders WHERE LOWER(email) = LOWER(?) AND id != ?', [cleanEmail, existing.id]);
+        if (conflict) {
+          res.status(400).json({ error: 'Another sender entry already uses this email address.' });
+          return;
+        }
+
+        if (cleanPass || cleanEmail !== String(existing.email).toLowerCase() || existing.status === 'auth_error') {
+          if (!cleanPass && existing.status === 'auth_error') {
+            res.status(400).json({
+              error: 'Is sender par pehle se App Password error hai. Kripya naya 16-letter Google App Password enter karke save karein.',
+            });
+            return;
+          }
+          const check = await verifySmtpTransporter({
+            host: cleanHost,
+            port: cleanPort,
+            email: cleanEmail,
+            pass: finalPass,
+          });
+          if (!check.ok) {
+            res.status(400).json({ error: check.message });
+            return;
+          }
+        }
+
+        const makePrimary = is_primary !== undefined ? (is_primary ? 1 : 0) : existing.is_primary;
+        const nextEnabled = is_enabled !== undefined ? (is_enabled ? 1 : 0) : existing.is_enabled;
+        if (makePrimary) {
+          dbRun('UPDATE email_senders SET is_primary = 0 WHERE id != ?', [existing.id]);
+          setSetting('smtp_user', cleanEmail);
+          setSetting('smtp_host', cleanHost);
+          setSetting('smtp_port', String(cleanPort));
+          setSetting('smtp_pass', finalPass);
+        }
+        const resetStatus = nextEnabled ? 'active' : 'disabled';
+        dbRun(
+          `UPDATE email_senders
+           SET label = ?, email = ?, app_password = ?, smtp_host = ?, smtp_port = ?, daily_limit = ?,
+               is_primary = ?, is_enabled = ?, status = ?, last_error = NULL, updated_at = ?
+           WHERE id = ?`,
+          [
+            cleanLabel || existing.label || 'Gmail Sender',
+            cleanEmail,
+            finalPass,
+            cleanHost,
+            cleanPort,
+            cleanLimit,
+            makePrimary,
+            nextEnabled,
+            resetStatus,
+            now,
+            existing.id,
+          ]
+        );
+        persistDbImmediate();
+        const updated = dbGet<any>('SELECT * FROM email_senders WHERE id = ?', [existing.id]);
+        res.json({ success: true, sender: sanitizeEmailSenderRow(updated), ...buildEmailSenderPoolSummary() });
+        return;
+      }
+
+      if (!cleanPass || cleanPass.length < 8) {
+        res.status(400).json({ error: 'Please enter the 16-character Google App Password for this Gmail account.' });
+        return;
+      }
+
+      // Verify credentials live against Gmail SMTP BEFORE saving to database so broken passwords never poison registration
+      const check = await verifySmtpTransporter({
+        host: cleanHost,
+        port: cleanPort,
+        email: cleanEmail,
+        pass: cleanPass,
+      });
+      if (!check.ok) {
+        res.status(400).json({ error: check.message });
+        return;
+      }
+
+      const existingCount = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM email_senders')?.c || 0;
+      const makePrimary = is_primary === true || existingCount === 0 ? 1 : 0;
+      if (makePrimary) {
+        dbRun('UPDATE email_senders SET is_primary = 0', []);
+        setSetting('smtp_user', cleanEmail);
+        setSetting('smtp_host', cleanHost);
+        setSetting('smtp_port', String(cleanPort));
+        setSetting('smtp_pass', cleanPass);
+      }
+      const newId = makeId('snd');
+      dbRun(
+        `INSERT INTO email_senders
+         (id, label, email, app_password, smtp_host, smtp_port, daily_limit, sent_today, last_sent_date, is_primary, is_enabled, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'active', ?, ?)`,
+        [
+          newId,
+          cleanLabel || (makePrimary ? 'Primary Sender' : `Backup Sender ${existingCount + 1}`),
+          cleanEmail,
+          cleanPass,
+          cleanHost,
+          cleanPort,
+          cleanLimit,
+          today,
+          makePrimary,
+          is_enabled === false ? 0 : 1,
+          now,
+          now,
+        ]
+      );
+      persistDbImmediate();
+      const created = dbGet<any>('SELECT * FROM email_senders WHERE id = ?', [newId]);
+      res.json({ success: true, sender: sanitizeEmailSenderRow(created), ...buildEmailSenderPoolSummary() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to save Gmail sender' });
+    }
+  });
+
+  app.post('/api/gmail/senders/:id/set-primary', requireAdmin, (req, res) => {
+    const sender = dbGet<any>('SELECT * FROM email_senders WHERE id = ?', [req.params.id]);
+    if (!sender) {
+      res.status(404).json({ error: 'Gmail sender not found.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    dbRun('UPDATE email_senders SET is_primary = 0', []);
+    dbRun(
+      `UPDATE email_senders SET is_primary = 1, is_enabled = 1, status = CASE WHEN status = 'disabled' THEN 'active' ELSE status END, updated_at = ? WHERE id = ?`,
+      [now, sender.id]
+    );
+    setSetting('smtp_user', sender.email);
+    setSetting('smtp_host', sender.smtp_host || 'smtp.gmail.com');
+    setSetting('smtp_port', String(sender.smtp_port || 587));
+    if (normalizeAppPassword(sender.app_password)) {
+      setSetting('smtp_pass', normalizeAppPassword(sender.app_password));
+    }
+    persistDbImmediate();
+    res.json({ success: true, ...buildEmailSenderPoolSummary() });
+  });
+
+  app.post('/api/gmail/senders/:id/toggle', requireAdmin, (req, res) => {
+    const sender = dbGet<any>('SELECT * FROM email_senders WHERE id = ?', [req.params.id]);
+    if (!sender) {
+      res.status(404).json({ error: 'Gmail sender not found.' });
+      return;
+    }
+    const nextEnabled = req.body?.is_enabled !== undefined ? (req.body.is_enabled ? 1 : 0) : sender.is_enabled ? 0 : 1;
+    const now = new Date().toISOString();
+    const nextStatus = nextEnabled ? (sender.status === 'disabled' ? 'active' : sender.status) : 'disabled';
+    dbRun('UPDATE email_senders SET is_enabled = ?, status = ?, updated_at = ? WHERE id = ?', [
+      nextEnabled,
+      nextStatus,
+      now,
+      sender.id,
+    ]);
+    persistDbImmediate();
+    res.json({ success: true, ...buildEmailSenderPoolSummary() });
+  });
+
+  app.post('/api/gmail/senders/:id/reset-quota', requireAdmin, (req, res) => {
+    const sender = dbGet<any>('SELECT * FROM email_senders WHERE id = ?', [req.params.id]);
+    if (!sender) {
+      res.status(404).json({ error: 'Gmail sender not found.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const today = getTodayIstDateStr();
+    dbRun(
+      `UPDATE email_senders
+       SET sent_today = 0, last_sent_date = ?, status = CASE WHEN is_enabled = 1 THEN 'active' ELSE 'disabled' END, last_error = NULL, updated_at = ?
+       WHERE id = ?`,
+      [today, now, sender.id]
+    );
+    persistDbImmediate();
+    res.json({ success: true, ...buildEmailSenderPoolSummary() });
+  });
+
+  app.post('/api/gmail/senders/:id/test', requireAdmin, async (req, res) => {
+    try {
+      const sender = dbGet<any>('SELECT * FROM email_senders WHERE id = ?', [req.params.id]);
+      if (!sender) {
+        res.status(404).json({ success: false, message: 'Gmail sender not found.' });
+        return;
+      }
+      const to = String(req.body?.to || sender.email).trim();
+      const attempt = await sendViaSingleSmtpSender(sender, {
+        to,
+        subject: `Pariksha CBT - Sender Test (${sender.email})`,
+        html: `<p>Verification test email delivered cleanly from <strong>${sender.email}</strong> (${sender.label || 'Pool Sender'}).</p>`,
+      });
+      res.json({
+        success: attempt.sent,
+        message: attempt.message,
+        ...buildEmailSenderPoolSummary(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, message: err?.message || 'Sender test failed' });
+    }
+  });
+
+  app.delete('/api/gmail/senders/:id', requireAdmin, (req, res) => {
+    const sender = dbGet<any>('SELECT * FROM email_senders WHERE id = ?', [req.params.id]);
+    if (!sender) {
+      res.status(404).json({ error: 'Gmail sender not found.' });
+      return;
+    }
+    dbRun('DELETE FROM email_senders WHERE id = ?', [sender.id]);
+    if (sender.is_primary) {
+      const replacement = dbGet<any>(
+        'SELECT * FROM email_senders ORDER BY is_enabled DESC, created_at ASC LIMIT 1'
+      );
+      if (replacement) {
+        dbRun('UPDATE email_senders SET is_primary = 1 WHERE id = ?', [replacement.id]);
+        setSetting('smtp_user', replacement.email);
+        if (normalizeAppPassword(replacement.app_password)) {
+          setSetting('smtp_pass', normalizeAppPassword(replacement.app_password));
+        }
+      }
+    }
+    persistDbImmediate();
+    res.json({ success: true, ...buildEmailSenderPoolSummary() });
   });
 
   app.post('/api/gmail/test', requireAdmin, async (req, res) => {
@@ -4910,10 +7579,190 @@ async function createApp() {
         html: '<p>Your Pariksha CBT Gmail Mailer integration is configured and working properly.</p>',
         googleToken,
       });
-      res.json({ success: mailRes.sent, message: mailRes.message });
+      res.json({ success: mailRes.sent, message: mailRes.message, ...buildEmailSenderPoolSummary() });
     } catch (err: any) {
       res.status(500).json({ success: false, message: err.message || 'Test dispatch failed' });
     }
+  });
+
+  // -------------------- ADMIN ACCESS CONTROL (APPROVED EMAILS) --------------------
+  function buildApprovedAdminsPayload() {
+    const rows = dbAll<any>('SELECT * FROM approved_admin_emails ORDER BY created_at DESC');
+    const enriched = rows.map((r) => {
+      const u = dbGet<any>('SELECT id, name, password_hash, status FROM users WHERE LOWER(email) = LOWER(?)', [r.email]);
+      return {
+        id: r.id,
+        email: r.email,
+        name: r.name || u?.name || '',
+        notes: r.notes || '',
+        is_active: Boolean(r.is_active),
+        added_by: r.added_by || '',
+        has_password: Boolean(u?.password_hash),
+        created_at: r.created_at,
+        updated_at: r.updated_at || r.created_at,
+      };
+    });
+    return {
+      direct_admins: Array.from(ADMIN_EMAILS),
+      approved_admins: enriched,
+    };
+  }
+
+  app.get('/api/admin/approved-emails', requireAdmin, (_req, res) => {
+    res.json(buildApprovedAdminsPayload());
+  });
+
+  app.post('/api/admin/approved-emails', requireAdmin, (req: AuthedRequest, res) => {
+    try {
+      const { email, name, notes, password } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Valid Gmail / email address is required.' });
+        return;
+      }
+      if (ADMIN_EMAILS.has(cleanEmail)) {
+        res.status(400).json({
+          error: `${cleanEmail} is already a permanent Direct Super Admin and always has Admin Panel access.`,
+        });
+        return;
+      }
+      const rawPassword = String(password || '').trim();
+      if (rawPassword && rawPassword.length < 6) {
+        res.status(400).json({ error: 'Optional login password must be at least 6 characters.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const cleanName = String(name || '').trim() || cleanEmail.split('@')[0];
+      const cleanNotes = String(notes || '').trim();
+      const addedBy = req.auth?.email || 'Super Admin';
+      const existing = dbGet<any>('SELECT * FROM approved_admin_emails WHERE LOWER(email) = LOWER(?)', [cleanEmail]);
+
+      if (existing) {
+        dbRun(
+          `UPDATE approved_admin_emails
+           SET name = COALESCE(NULLIF(?, ''), name),
+               notes = ?,
+               is_active = 1,
+               added_by = ?,
+               updated_at = ?
+           WHERE id = ?`,
+          [cleanName, cleanNotes, addedBy, now, existing.id]
+        );
+      } else {
+        dbRun(
+          `INSERT INTO approved_admin_emails (id, email, name, notes, is_active, added_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 1, ?, ?, ?)`,
+          [makeId('adm'), cleanEmail, cleanName, cleanNotes, addedBy, now, now]
+        );
+      }
+
+      // Sync or create admin user account so Google Sign-In or optional password login works immediately
+      const existingUser = dbGet<any>('SELECT * FROM users WHERE LOWER(email) = LOWER(?)', [cleanEmail]);
+      if (existingUser) {
+        dbRun(
+          `UPDATE users
+           SET role = 'admin',
+               status = 'active',
+               email_verified = 1,
+               name = COALESCE(NULLIF(?, ''), name),
+               password_hash = COALESCE(?, password_hash),
+               updated_at = ?
+           WHERE id = ?`,
+          [cleanName, rawPassword ? hashPassword(rawPassword) : null, now, existingUser.id]
+        );
+      } else if (rawPassword) {
+        dbRun(
+          `INSERT INTO users (id, name, email, roll_number, password_hash, role, status, admit_card_enabled, email_verified, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'admin', 'active', 1, 1, ?, ?)`,
+          [makeId('usr'), cleanName, cleanEmail, `ADMIN-${Date.now().toString().slice(-4)}`, hashPassword(rawPassword), now, now]
+        );
+      }
+
+      persistDbImmediate();
+      res.json({
+        success: true,
+        message: `${cleanEmail} approved for Admin Panel login!`,
+        ...buildApprovedAdminsPayload(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to approve admin email' });
+    }
+  });
+
+  app.post('/api/admin/approved-emails/:id/toggle', requireAdmin, (req, res) => {
+    const row = dbGet<any>('SELECT * FROM approved_admin_emails WHERE id = ?', [req.params.id]);
+    if (!row) {
+      res.status(404).json({ error: 'Approved admin entry not found.' });
+      return;
+    }
+    const nextActive = req.body?.is_active !== undefined ? (req.body.is_active ? 1 : 0) : row.is_active ? 0 : 1;
+    const now = new Date().toISOString();
+    dbRun('UPDATE approved_admin_emails SET is_active = ?, updated_at = ? WHERE id = ?', [
+      nextActive,
+      now,
+      row.id,
+    ]);
+    dbRun("UPDATE users SET role = ?, updated_at = ? WHERE LOWER(email) = LOWER(?)", [
+      nextActive ? 'admin' : 'student',
+      now,
+      row.email,
+    ]);
+    persistDbImmediate();
+    res.json({ success: true, ...buildApprovedAdminsPayload() });
+  });
+
+  app.post('/api/admin/approved-emails/:id/set-password', requireAdmin, (req, res) => {
+    const row = dbGet<any>('SELECT * FROM approved_admin_emails WHERE id = ?', [req.params.id]);
+    if (!row) {
+      res.status(404).json({ error: 'Approved admin entry not found.' });
+      return;
+    }
+    const pass = String(req.body?.password || '').trim();
+    if (pass.length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const existingUser = dbGet<any>('SELECT * FROM users WHERE LOWER(email) = LOWER(?)', [row.email]);
+    if (existingUser) {
+      dbRun(
+        `UPDATE users SET password_hash = ?, role = ?, status = 'active', email_verified = 1, updated_at = ? WHERE id = ?`,
+        [hashPassword(pass), row.is_active ? 'admin' : 'student', now, existingUser.id]
+      );
+    } else {
+      dbRun(
+        `INSERT INTO users (id, name, email, roll_number, password_hash, role, status, admit_card_enabled, email_verified, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', 1, 1, ?, ?)`,
+        [
+          makeId('usr'),
+          row.name || row.email.split('@')[0],
+          row.email,
+          `ADMIN-${Date.now().toString().slice(-4)}`,
+          hashPassword(pass),
+          row.is_active ? 'admin' : 'student',
+          now,
+          now,
+        ]
+      );
+    }
+    persistDbImmediate();
+    res.json({ success: true, ...buildApprovedAdminsPayload() });
+  });
+
+  app.delete('/api/admin/approved-emails/:id', requireAdmin, (req, res) => {
+    const row = dbGet<any>('SELECT * FROM approved_admin_emails WHERE id = ?', [req.params.id]);
+    if (!row) {
+      res.status(404).json({ error: 'Approved admin entry not found.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    dbRun('DELETE FROM approved_admin_emails WHERE id = ?', [row.id]);
+    if (!ADMIN_EMAILS.has(String(row.email).toLowerCase())) {
+      dbRun("UPDATE users SET role = 'student', updated_at = ? WHERE LOWER(email) = LOWER(?)", [now, row.email]);
+    }
+    persistDbImmediate();
+    res.json({ success: true, ...buildApprovedAdminsPayload() });
   });
 
   function getLocalCollectionCounts() {
@@ -4927,6 +7776,8 @@ async function createApp() {
       exam_attempts: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM exam_attempts')?.c || 0,
       answers: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM answers')?.c || 0,
       settings: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM settings')?.c || 0,
+      exam_patterns: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM exam_patterns')?.c || 0,
+      pyq_documents: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM pyq_documents')?.c || 0,
     };
   }
 
@@ -4966,12 +7817,12 @@ async function createApp() {
     }
     const start = Date.now();
     try {
-      const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${encodeURIComponent(dbId)}/documents/settings/public${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''}`;
+      const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${encodeURIComponent(dbId)}/documents/test/connection${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''}`;
       const fRes = await fetch(url);
       const latencyMs = Date.now() - start;
       setSetting('firebase_last_latency', String(latencyMs));
-      // 200 or 404/403 from Firestore REST confirms live reachability to Google Firestore API
-      const connected = fRes.status < 500;
+      // 200 or 404 on test/connection confirms live reachability to Google Firestore API & deployed rules
+      const connected = fRes.status === 200 || fRes.status === 404 || fRes.status < 500;
       res.json({ connected, latencyMs, projectId });
     } catch (err: any) {
       res.json({ connected: false, error: err.message || 'Network error reaching Firestore' });
@@ -4981,24 +7832,84 @@ async function createApp() {
   app.get('/api/firebase/export', requireAdmin, (_req, res) => {
     const subjects = dbAll<any>('SELECT id, name, code, description, created_at FROM subjects');
     const topics = dbAll<any>('SELECT id, subject_id, name, description, created_at FROM topics');
-    const questions = dbAll<any>(
-      `SELECT id, question_id_code, subject_id, topic_id, question_en, question_hi,
-        option_a_en, option_a_hi, option_b_en, option_b_hi, option_c_en, option_c_hi, option_d_en, option_d_hi,
-        image_url, option_a_image_url, option_b_image_url, option_c_image_url, option_d_image_url, has_diagram,
-        correct_answer, difficulty, marks, negative_marks, explanation, source_type, verification_status,
-        exam_category, pyq_year, created_at
-       FROM questions`
+    const questions = dbAll<any>('SELECT * FROM questions');
+    const rawExams = dbAll<any>('SELECT * FROM exams');
+    const examQuestionRows = dbAll<{ exam_id: string; question_id: string; order_index: number }>(
+      'SELECT exam_id, question_id, order_index FROM exam_questions ORDER BY exam_id ASC, order_index ASC, rowid ASC'
     );
-    const exams = dbAll<any>(
-      `SELECT id, name, exam_code, exam_category, description, total_questions, total_marks,
-        duration_minutes, negative_marks, status, results_published, created_at
-       FROM exams`
+    const eqByExam = new Map<string, string[]>();
+    for (const row of examQuestionRows) {
+      if (!eqByExam.has(row.exam_id)) eqByExam.set(row.exam_id, []);
+      eqByExam.get(row.exam_id)!.push(row.question_id);
+    }
+    const exams = rawExams.map((e) => ({
+      ...e,
+      question_ids: eqByExam.get(e.id) || [],
+    }));
+    const users = dbAll<any>(
+      `SELECT id, name, email, mobile, roll_number, role, status, email_verified, created_at, updated_at
+       FROM users`
+    ).map((u) => ({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      mobile: u.mobile || '',
+      roll_number: u.roll_number || '',
+      role: u.role === 'admin' ? 'admin' : 'student',
+      status: u.status || 'active',
+      emailVerified: Boolean(u.email_verified),
+      created_at: u.created_at,
+      updated_at: u.updated_at || u.created_at,
+    }));
+    const exam_attempts = dbAll<any>(
+      `SELECT id, exam_id, student_id, start_time, end_time, status, tab_switches
+       FROM exam_attempts`
     );
     const results = dbAll<any>(
       `SELECT id, attempt_id, exam_id, student_id, total_questions, total_marks, attempted,
-        correct, wrong, unanswered, final_score, percentage, accuracy, time_taken_seconds, rank, is_published, created_at
+        correct, wrong, unanswered, marks_obtained, negative_marks_deducted,
+        final_score, percentage, accuracy, time_taken_seconds, rank, is_published, created_at
        FROM results`
     );
+    const exam_patterns = dbAll<any>(
+      `SELECT id, code, name, category, default_duration_minutes, default_positive_marks,
+        default_negative_marks, total_questions_default, language_support, sections_json,
+        is_active, created_at, updated_at
+       FROM exam_patterns`
+    );
+    const pyq_documents = dbAll<any>(
+      `SELECT id, exam_pattern_id, exam_name, exam_year, shift, original_filename,
+        file_sha256, file_size_bytes, drive_folder_name, drive_file_id, drive_web_view_link,
+        language_detected, pdf_type, page_count, ingestion_status, question_folder_id,
+        uploaded_by, created_at, updated_at
+       FROM pyq_documents`
+    );
+    const question_folders = dbAll<any>(
+      `SELECT id, name, slug, parent_id, folder_type, description, color, sort_order,
+        default_duration, default_pos_marks, default_neg_marks, default_total_q, created_at, updated_at
+       FROM question_folders`
+    );
+    const rawQuestionFiles = dbAll<any>(
+      `SELECT qf.id, qf.folder_id, qf.name, qf.original_filename, qf.source_type, qf.exam_name,
+        qf.pyq_year, qf.exam_date, qf.shift, qf.tier, qf.description, qf.is_published_to_students,
+        qf.published_exam_id, qf.duration_minutes, qf.positive_marks, qf.negative_marks,
+        qf.total_marks, qf.publish_status, qf.start_datetime, qf.end_datetime, qf.language_mode,
+        (SELECT COUNT(*) FROM question_file_items qfi WHERE qfi.file_id = qf.id) as question_count,
+        qf.created_at, qf.updated_at
+       FROM question_files qf`
+    );
+    const fileItemRows = dbAll<{ file_id: string; question_id: string; order_index: number }>(
+      'SELECT file_id, question_id, order_index FROM question_file_items ORDER BY file_id ASC, order_index ASC, rowid ASC'
+    );
+    const qfiByFile = new Map<string, string[]>();
+    for (const row of fileItemRows) {
+      if (!qfiByFile.has(row.file_id)) qfiByFile.set(row.file_id, []);
+      qfiByFile.get(row.file_id)!.push(row.question_id);
+    }
+    const question_files = rawQuestionFiles.map((qf) => ({
+      ...qf,
+      question_ids: qfiByFile.get(qf.id) || [],
+    }));
     const settingsRows = dbAll<{ key: string; value: string }>(
       "SELECT key, value FROM settings WHERE key != 'smtp_pass' AND key != 'firebase_last_sync'"
     );
@@ -5008,11 +7919,17 @@ async function createApp() {
     });
 
     res.json({
+      users,
       subjects,
       topics,
       questions,
       exams,
+      exam_attempts,
       results,
+      exam_patterns,
+      pyq_documents,
+      question_folders,
+      question_files,
       settings: settingsObj,
     });
   });
@@ -5029,12 +7946,1673 @@ async function createApp() {
       breakdown,
     };
     setSetting('firebase_last_sync', JSON.stringify(syncSnapshot));
+    persistDbImmediate();
     res.json({
       success: true,
       cloudSynced: Boolean(cloudSynced),
       totalSynced,
       breakdown,
     });
+  });
+
+  app.post('/api/firebase/hydrate', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    const usersList: any[] = Array.isArray(body.users) ? body.users : [];
+    const subjectsList: any[] = Array.isArray(body.subjects) ? body.subjects : [];
+    const topicsList: any[] = Array.isArray(body.topics) ? body.topics : [];
+    const questionsList: any[] = Array.isArray(body.questions) ? body.questions : [];
+    const examsList: any[] = Array.isArray(body.exams) ? body.exams : [];
+    const attemptsList: any[] = Array.isArray(body.exam_attempts) ? body.exam_attempts : [];
+    const resultsList: any[] = Array.isArray(body.results) ? body.results : [];
+    const foldersList: any[] = Array.isArray(body.question_folders) ? body.question_folders : [];
+    const filesList: any[] = Array.isArray(body.question_files) ? body.question_files : [];
+    const patternsList: any[] = Array.isArray(body.exam_patterns) ? body.exam_patterns : [];
+    const docsList: any[] = Array.isArray(body.pyq_documents) ? body.pyq_documents : [];
+    const settingsObj: Record<string, any> = body.settings && typeof body.settings === 'object' ? body.settings : {};
+
+    const now = new Date().toISOString();
+    const restoredCounts = {
+      users: 0,
+      subjects: 0,
+      topics: 0,
+      questions: 0,
+      exams: 0,
+      exam_questions: 0,
+      exam_attempts: 0,
+      results: 0,
+      question_folders: 0,
+      question_files: 0,
+      exam_patterns: 0,
+      pyq_documents: 0,
+      settings: 0,
+    };
+
+    try {
+      db.run('BEGIN TRANSACTION;');
+
+      for (const s of subjectsList) {
+        const sid = String(s?.id || '').trim();
+        const sname = String(s?.name || '').trim();
+        if (!sid || !sname) continue;
+        db.run(
+          `INSERT INTO subjects (id, name, code, description, created_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             name = excluded.name,
+             code = COALESCE(excluded.code, subjects.code),
+             description = COALESCE(excluded.description, subjects.description)`,
+          [sid, sname, s.code || null, s.description || null, s.created_at || now]
+        );
+        restoredCounts.subjects++;
+      }
+
+      const fallbackSubjectId =
+        dbGet<{ id: string }>('SELECT id FROM subjects ORDER BY rowid ASC LIMIT 1')?.id || 'sub_gs';
+
+      for (const t of topicsList) {
+        const tid = String(t?.id || '').trim();
+        const sid = String(t?.subject_id || '').trim() || fallbackSubjectId;
+        const tname = String(t?.name || '').trim();
+        if (!tid || !tname) continue;
+        db.run(
+          `INSERT INTO topics (id, subject_id, name, description, created_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             subject_id = excluded.subject_id,
+             name = excluded.name,
+             description = COALESCE(excluded.description, topics.description)`,
+          [tid, sid, tname, t.description || null, t.created_at || now]
+        );
+        restoredCounts.topics++;
+      }
+
+      for (const q of questionsList) {
+        const qid = String(q?.id || '').trim();
+        const ans = String(q?.correct_answer || '').trim().toUpperCase();
+        const qEn = String(q?.question_en || q?.question_hi || '').trim();
+        if (!qid || !qEn || !['A', 'B', 'C', 'D'].includes(ans)) continue;
+
+        const cleanSupportingJson = (() => {
+          if (!q.supporting_images_json && !Array.isArray(q.supporting_images)) return null;
+          try {
+            const arr = Array.isArray(q.supporting_images)
+              ? q.supporting_images
+              : JSON.parse(String(q.supporting_images_json));
+            if (!Array.isArray(arr)) return null;
+            const filtered = arr
+              .map((u: any) => String(u || '').trim())
+              .filter((u: string) => Boolean(u) && !u.toLowerCase().startsWith('data:'));
+            return filtered.length > 0 ? JSON.stringify(filtered) : null;
+          } catch {
+            return null;
+          }
+        })();
+
+        db.run(
+          `INSERT INTO questions (
+            id, question_id_code, subject_id, topic_id, subtopic,
+            question_en, question_hi,
+            option_a_en, option_a_hi, option_b_en, option_b_hi,
+            option_c_en, option_c_hi, option_d_en, option_d_hi,
+            option_a_image_url, option_b_image_url, option_c_image_url, option_d_image_url,
+            image_url, supporting_images_json, solution_image_url,
+            image_drive_file_id, option_a_drive_file_id, option_b_drive_file_id,
+            option_c_drive_file_id, option_d_drive_file_id, solution_drive_file_id,
+            has_diagram, correct_answer, difficulty, marks, negative_marks,
+            explanation, explanation_en, explanation_hi,
+            source_type, verification_status, language_mode,
+            exam_category, pyq_year, shift,
+            source_document_id, original_filename, source_document_drive_id, source_page_number,
+            question_origin_category, exam_pattern_id, translation_status, parent_question_id,
+            canonical_hash, content_hash,
+            created_at
+          ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?,
+            ?
+          )
+          ON CONFLICT(id) DO UPDATE SET
+            question_id_code = COALESCE(excluded.question_id_code, questions.question_id_code),
+            subject_id = excluded.subject_id,
+            topic_id = COALESCE(excluded.topic_id, questions.topic_id),
+            subtopic = COALESCE(excluded.subtopic, questions.subtopic),
+            question_en = excluded.question_en,
+            question_hi = COALESCE(excluded.question_hi, questions.question_hi),
+            option_a_en = COALESCE(excluded.option_a_en, questions.option_a_en),
+            option_a_hi = COALESCE(excluded.option_a_hi, questions.option_a_hi),
+            option_b_en = COALESCE(excluded.option_b_en, questions.option_b_en),
+            option_b_hi = COALESCE(excluded.option_b_hi, questions.option_b_hi),
+            option_c_en = COALESCE(excluded.option_c_en, questions.option_c_en),
+            option_c_hi = COALESCE(excluded.option_c_hi, questions.option_c_hi),
+            option_d_en = COALESCE(excluded.option_d_en, questions.option_d_en),
+            option_d_hi = COALESCE(excluded.option_d_hi, questions.option_d_hi),
+            option_a_image_url = COALESCE(excluded.option_a_image_url, questions.option_a_image_url),
+            option_b_image_url = COALESCE(excluded.option_b_image_url, questions.option_b_image_url),
+            option_c_image_url = COALESCE(excluded.option_c_image_url, questions.option_c_image_url),
+            option_d_image_url = COALESCE(excluded.option_d_image_url, questions.option_d_image_url),
+            image_url = COALESCE(excluded.image_url, questions.image_url),
+            supporting_images_json = COALESCE(excluded.supporting_images_json, questions.supporting_images_json),
+            solution_image_url = COALESCE(excluded.solution_image_url, questions.solution_image_url),
+            has_diagram = excluded.has_diagram,
+            correct_answer = excluded.correct_answer,
+            difficulty = excluded.difficulty,
+            marks = excluded.marks,
+            negative_marks = excluded.negative_marks,
+            explanation = COALESCE(excluded.explanation, questions.explanation),
+            explanation_en = COALESCE(excluded.explanation_en, questions.explanation_en),
+            explanation_hi = COALESCE(excluded.explanation_hi, questions.explanation_hi),
+            source_type = excluded.source_type,
+            verification_status = excluded.verification_status,
+            language_mode = excluded.language_mode,
+            exam_category = COALESCE(excluded.exam_category, questions.exam_category),
+            pyq_year = COALESCE(excluded.pyq_year, questions.pyq_year),
+            shift = COALESCE(excluded.shift, questions.shift),
+            canonical_hash = COALESCE(excluded.canonical_hash, questions.canonical_hash),
+            content_hash = COALESCE(excluded.content_hash, questions.content_hash)`,
+          [
+            qid,
+            q.question_id_code || null,
+            String(q.subject_id || '').trim() || fallbackSubjectId,
+            q.topic_id || null,
+            q.subtopic || null,
+            qEn,
+            q.question_hi || '',
+            q.option_a_en || '',
+            q.option_a_hi || '',
+            q.option_b_en || '',
+            q.option_b_hi || '',
+            q.option_c_en || '',
+            q.option_c_hi || '',
+            q.option_d_en || '',
+            q.option_d_hi || '',
+            q.option_a_image_url || null,
+            q.option_b_image_url || null,
+            q.option_c_image_url || null,
+            q.option_d_image_url || null,
+            q.image_url || null,
+            cleanSupportingJson,
+            q.solution_image_url || null,
+            q.image_drive_file_id || null,
+            q.option_a_drive_file_id || null,
+            q.option_b_drive_file_id || null,
+            q.option_c_drive_file_id || null,
+            q.option_d_drive_file_id || null,
+            q.solution_drive_file_id || null,
+            (q.has_diagram || cleanSupportingJson) ? 1 : 0,
+            ans,
+            q.difficulty || 'medium',
+            Number(q.marks ?? 1),
+            Number(q.negative_marks ?? 0.25),
+            q.explanation || '',
+            q.explanation_en || q.explanation || '',
+            q.explanation_hi || '',
+            q.source_type || 'manual',
+            q.verification_status || 'admin_verified',
+            q.language_mode || 'bilingual',
+            q.exam_category || null,
+            q.pyq_year || null,
+            q.shift || null,
+            q.source_document_id || null,
+            q.original_filename || null,
+            q.source_document_drive_id || null,
+            q.source_page_number !== undefined && q.source_page_number !== null ? Number(q.source_page_number) : null,
+            q.question_origin_category || null,
+            q.exam_pattern_id || null,
+            q.translation_status || 'verified',
+            q.parent_question_id || null,
+            q.content_hash || q.canonical_hash || null,
+            q.content_hash || q.canonical_hash || null,
+            q.created_at || now,
+          ]
+        );
+        restoredCounts.questions++;
+      }
+
+      const examQuestionMap = new Map<string, string[]>();
+
+      for (const e of examsList) {
+        const eid = String(e?.id || '').trim();
+        const ename = String(e?.name || '').trim();
+        if (!eid || !ename) continue;
+
+        const qIds: string[] = Array.isArray(e.question_ids)
+          ? e.question_ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+          : [];
+        if (qIds.length > 0) {
+          examQuestionMap.set(eid, qIds);
+        }
+
+        const totalQ = qIds.length > 0 ? qIds.length : Number(e.total_questions || 0);
+        db.run(
+          `INSERT INTO exams (
+            id, name, exam_code, exam_category, exam_type, sub_exam, pyq_year, exam_date, shift, tier,
+            description, subject_id, total_questions, total_marks, passing_marks,
+            duration_minutes, positive_marks, negative_marks, language_mode, difficulty_level, exam_mode,
+            start_datetime, end_datetime, status, instructions,
+            is_active, results_published, admit_card_enabled, allow_reattempt, max_attempts,
+            require_gate_verification, calculator_enabled, created_at
+          ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?
+          )
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            exam_code = COALESCE(excluded.exam_code, exams.exam_code),
+            exam_category = COALESCE(excluded.exam_category, exams.exam_category),
+            exam_type = COALESCE(excluded.exam_type, exams.exam_type),
+            sub_exam = COALESCE(excluded.sub_exam, exams.sub_exam),
+            pyq_year = COALESCE(excluded.pyq_year, exams.pyq_year),
+            exam_date = COALESCE(excluded.exam_date, exams.exam_date),
+            shift = COALESCE(excluded.shift, exams.shift),
+            tier = COALESCE(excluded.tier, exams.tier),
+            description = COALESCE(excluded.description, exams.description),
+            subject_id = COALESCE(excluded.subject_id, exams.subject_id),
+            total_questions = CASE WHEN excluded.total_questions > 0 THEN excluded.total_questions ELSE exams.total_questions END,
+            total_marks = CASE WHEN excluded.total_marks > 0 THEN excluded.total_marks ELSE exams.total_marks END,
+            passing_marks = excluded.passing_marks,
+            duration_minutes = excluded.duration_minutes,
+            positive_marks = excluded.positive_marks,
+            negative_marks = excluded.negative_marks,
+            language_mode = excluded.language_mode,
+            difficulty_level = excluded.difficulty_level,
+            exam_mode = excluded.exam_mode,
+            start_datetime = COALESCE(excluded.start_datetime, exams.start_datetime),
+            end_datetime = COALESCE(excluded.end_datetime, exams.end_datetime),
+            status = excluded.status,
+            instructions = COALESCE(excluded.instructions, exams.instructions),
+            is_active = excluded.is_active,
+            results_published = excluded.results_published,
+            admit_card_enabled = excluded.admit_card_enabled,
+            allow_reattempt = excluded.allow_reattempt,
+            max_attempts = excluded.max_attempts,
+            require_gate_verification = excluded.require_gate_verification,
+            calculator_enabled = excluded.calculator_enabled`,
+          [
+            eid,
+            ename,
+            e.exam_code || null,
+            e.exam_category || 'General',
+            e.exam_type || 'Mock Test',
+            e.sub_exam || null,
+            e.pyq_year || null,
+            e.exam_date || null,
+            e.shift || null,
+            e.tier || null,
+            e.description || '',
+            e.subject_id || null,
+            totalQ,
+            Number(e.total_marks ?? totalQ),
+            Number(e.passing_marks ?? 33),
+            Number(e.duration_minutes || 60),
+            Number(e.positive_marks ?? 1),
+            Number(e.negative_marks ?? 0.25),
+            e.language_mode || 'bilingual',
+            e.difficulty_level || 'Mixed',
+            e.exam_mode || 'Full Test',
+            e.start_datetime || now,
+            e.end_datetime || new Date(Date.now() + 365 * 86400000).toISOString(),
+            e.status || 'live',
+            e.instructions || 'Standard CBT instructions apply.',
+            e.is_active === 0 || e.is_active === false ? 0 : 1,
+            e.results_published === 0 || e.results_published === false ? 0 : 1,
+            e.admit_card_enabled === 0 || e.admit_card_enabled === false ? 0 : 1,
+            e.allow_reattempt === 0 || e.allow_reattempt === false ? 0 : 1,
+            Number(e.max_attempts || 0),
+            e.require_gate_verification ? 1 : 0,
+            e.calculator_enabled === 0 || e.calculator_enabled === false ? 0 : 1,
+            e.created_at || now,
+          ]
+        );
+        restoredCounts.exams++;
+
+        if (qIds.length > 0) {
+          db.run('DELETE FROM exam_questions WHERE exam_id = ?', [eid]);
+          qIds.forEach((qId, idx) => {
+            db.run('INSERT INTO exam_questions (id, exam_id, question_id, order_index) VALUES (?, ?, ?, ?)', [
+              makeId('eq'),
+              eid,
+              qId,
+              idx,
+            ]);
+            restoredCounts.exam_questions++;
+          });
+        }
+      }
+
+      for (const fld of foldersList) {
+        const fldId = String(fld?.id || '').trim();
+        const fldName = String(fld?.name || '').trim();
+        if (!fldId || !fldName) continue;
+        let slugVal: string | null = fld.slug ? String(fld.slug) : null;
+        if (slugVal) {
+          const slugConflict = dbGet<{ id: string }>(
+            'SELECT id FROM question_folders WHERE slug = ? AND id != ?',
+            [slugVal, fldId]
+          );
+          if (slugConflict) {
+            slugVal = `${slugVal}_${fldId.slice(-4)}`;
+          }
+        }
+        db.run(
+          `INSERT INTO question_folders (
+            id, name, slug, parent_id, folder_type, description, color, sort_order,
+            default_duration, default_pos_marks, default_neg_marks, default_total_q, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            parent_id = COALESCE(excluded.parent_id, question_folders.parent_id),
+            folder_type = excluded.folder_type,
+            description = COALESCE(excluded.description, question_folders.description),
+            color = excluded.color,
+            sort_order = excluded.sort_order,
+            default_duration = excluded.default_duration,
+            default_pos_marks = excluded.default_pos_marks,
+            default_neg_marks = excluded.default_neg_marks,
+            default_total_q = excluded.default_total_q,
+            updated_at = excluded.updated_at`,
+          [
+            fldId,
+            fldName,
+            slugVal,
+            fld.parent_id || null,
+            fld.folder_type === 'exam' ? 'exam' : 'category',
+            fld.description || null,
+            fld.color || 'indigo',
+            Number(fld.sort_order || 0),
+            Number(fld.default_duration || 60),
+            Number(fld.default_pos_marks ?? 2),
+            Number(fld.default_neg_marks ?? 0.5),
+            Number(fld.default_total_q || 100),
+            fld.created_at || now,
+            fld.updated_at || now,
+          ]
+        );
+        restoredCounts.question_folders++;
+      }
+
+      for (const fl of filesList) {
+        const flId = String(fl?.id || '').trim();
+        const folderId = String(fl?.folder_id || '').trim();
+        const flName = String(fl?.name || '').trim();
+        if (!flId || !folderId || !flName) continue;
+        const flStatus = normalizeVaultPublishStatus(fl.publish_status, fl.is_published_to_students);
+        db.run(
+          `INSERT INTO question_files (
+            id, folder_id, name, original_filename, source_type, exam_name, pyq_year, exam_date, shift, tier,
+            description, is_published_to_students, published_exam_id, duration_minutes, positive_marks, negative_marks,
+            total_marks, publish_status, start_datetime, end_datetime,
+            language_mode, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            folder_id = excluded.folder_id,
+            name = excluded.name,
+            original_filename = COALESCE(excluded.original_filename, question_files.original_filename),
+            source_type = excluded.source_type,
+            exam_name = COALESCE(excluded.exam_name, question_files.exam_name),
+            pyq_year = COALESCE(excluded.pyq_year, question_files.pyq_year),
+            exam_date = COALESCE(excluded.exam_date, question_files.exam_date),
+            shift = COALESCE(excluded.shift, question_files.shift),
+            tier = COALESCE(excluded.tier, question_files.tier),
+            description = COALESCE(excluded.description, question_files.description),
+            is_published_to_students = excluded.is_published_to_students,
+            published_exam_id = COALESCE(excluded.published_exam_id, question_files.published_exam_id),
+            duration_minutes = excluded.duration_minutes,
+            positive_marks = excluded.positive_marks,
+            negative_marks = excluded.negative_marks,
+            total_marks = COALESCE(excluded.total_marks, question_files.total_marks),
+            publish_status = excluded.publish_status,
+            start_datetime = COALESCE(excluded.start_datetime, question_files.start_datetime),
+            end_datetime = COALESCE(excluded.end_datetime, question_files.end_datetime),
+            language_mode = excluded.language_mode,
+            updated_at = excluded.updated_at`,
+          [
+            flId,
+            folderId,
+            flName,
+            fl.original_filename || null,
+            fl.source_type || 'official_pyq',
+            fl.exam_name || null,
+            fl.pyq_year || null,
+            fl.exam_date || null,
+            fl.shift || null,
+            fl.tier || null,
+            fl.description || null,
+            flStatus === 'live' ? 1 : 0,
+            fl.published_exam_id || null,
+            Number(fl.duration_minutes || 60),
+            Number(fl.positive_marks ?? 2),
+            Number(fl.negative_marks ?? 0.5),
+            fl.total_marks !== undefined && fl.total_marks !== null && Number(fl.total_marks) > 0 ? Number(fl.total_marks) : null,
+            flStatus,
+            fl.start_datetime || null,
+            fl.end_datetime || null,
+            fl.language_mode || 'bilingual',
+            fl.created_at || now,
+            fl.updated_at || now,
+          ]
+        );
+        restoredCounts.question_files++;
+
+        // Restore question_file_items from explicit question_ids (supports Draft & Scheduled papers) or linked exam
+        const linkedExamId = fl.published_exam_id ? String(fl.published_exam_id) : '';
+        const explicitFileQIds: string[] = Array.isArray(fl.question_ids)
+          ? fl.question_ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+          : [];
+        const restoredFileQIds =
+          explicitFileQIds.length > 0
+            ? explicitFileQIds
+            : linkedExamId
+            ? examQuestionMap.get(linkedExamId) || []
+            : [];
+        if (restoredFileQIds.length > 0) {
+          db.run('DELETE FROM question_file_items WHERE file_id = ?', [flId]);
+          restoredFileQIds.forEach((qId, idx) => {
+            db.run(
+              `INSERT OR IGNORE INTO question_file_items (id, file_id, question_id, order_index, created_at)
+               VALUES (?, ?, ?, ?, ?)`,
+              [makeId('qfi'), flId, qId, idx, now]
+            );
+          });
+        }
+      }
+
+      for (const pat of patternsList) {
+        const pid = String(pat?.id || '').trim();
+        const code = String(pat?.code || '').trim();
+        const pname = String(pat?.name || '').trim();
+        const cat = String(pat?.category || '').trim();
+        if (!pid || !code || !pname || !cat) continue;
+        const codeConflict = dbGet<{ id: string }>(
+          'SELECT id FROM exam_patterns WHERE code = ? AND id != ?',
+          [code, pid]
+        );
+        if (codeConflict) continue;
+        db.run(
+          `INSERT INTO exam_patterns (
+            id, code, name, category, default_duration_minutes, default_positive_marks,
+            default_negative_marks, total_questions_default, language_support, sections_json,
+            is_active, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            category = excluded.category,
+            default_duration_minutes = excluded.default_duration_minutes,
+            default_positive_marks = excluded.default_positive_marks,
+            default_negative_marks = excluded.default_negative_marks,
+            total_questions_default = excluded.total_questions_default,
+            language_support = excluded.language_support,
+            sections_json = COALESCE(excluded.sections_json, exam_patterns.sections_json),
+            is_active = excluded.is_active,
+            updated_at = excluded.updated_at`,
+          [
+            pid,
+            code,
+            pname,
+            cat,
+            Number(pat.default_duration_minutes || 60),
+            Number(pat.default_positive_marks ?? 2),
+            Number(pat.default_negative_marks ?? 0.5),
+            Number(pat.total_questions_default || 100),
+            pat.language_support || 'bilingual',
+            pat.sections_json || null,
+            pat.is_active === 0 || pat.is_active === false ? 0 : 1,
+            pat.created_at || now,
+            pat.updated_at || now,
+          ]
+        );
+        restoredCounts.exam_patterns++;
+      }
+
+      for (const d of docsList) {
+        const did = String(d?.id || '').trim();
+        if (!did || !d.exam_name || !d.original_filename || !d.file_sha256 || !d.drive_file_id || !d.drive_web_view_link) {
+          continue;
+        }
+        db.run(
+          `INSERT INTO pyq_documents (
+            id, exam_pattern_id, exam_name, exam_year, shift, original_filename,
+            file_sha256, file_size_bytes, drive_folder_name, drive_file_id, drive_web_view_link,
+            language_detected, pdf_type, page_count, ingestion_status, question_folder_id,
+            uploaded_by, notes, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            ingestion_status = excluded.ingestion_status,
+            question_folder_id = COALESCE(excluded.question_folder_id, pyq_documents.question_folder_id),
+            updated_at = excluded.updated_at`,
+          [
+            did,
+            d.exam_pattern_id || null,
+            d.exam_name,
+            d.exam_year || null,
+            d.shift || null,
+            d.original_filename,
+            d.file_sha256,
+            Number(d.file_size_bytes || 0),
+            d.drive_folder_name || 'Pariksha CBT Source PDFs',
+            d.drive_file_id,
+            d.drive_web_view_link,
+            d.language_detected || 'pending',
+            d.pdf_type || 'pending',
+            Number(d.page_count || 0),
+            d.ingestion_status || 'archived_in_drive',
+            d.question_folder_id || null,
+            d.uploaded_by || null,
+            d.notes || null,
+            d.created_at || now,
+            d.updated_at || now,
+          ]
+        );
+        restoredCounts.pyq_documents++;
+      }
+
+      for (const u of usersList) {
+        const uid = String(u?.id || '').trim();
+        const uEmail = String(u?.email || '').trim().toLowerCase();
+        const uName = String(u?.name || '').trim();
+        if (!uid || !uEmail || !uName) continue;
+        const resolvedRole: 'admin' | 'student' = isApprovedAdminEmail(uEmail) ? 'admin' : 'student';
+        const existingByEmail = dbGet<any>('SELECT id, roll_number FROM users WHERE LOWER(email) = LOWER(?)', [uEmail]);
+        if (existingByEmail && existingByEmail.id !== uid) {
+          db.run(
+            `UPDATE users SET
+              name = COALESCE(NULLIF(?, ''), name),
+              mobile = COALESCE(NULLIF(?, ''), mobile),
+              role = ?,
+              updated_at = ?
+            WHERE id = ?`,
+            [uName, u.mobile || '', resolvedRole, now, existingByEmail.id]
+          );
+          restoredCounts.users++;
+          continue;
+        }
+        const rawRoll = u.roll_number ? String(u.roll_number).trim() : '';
+        const rollConflict = rawRoll
+          ? dbGet<any>('SELECT id FROM users WHERE roll_number = ? AND id != ?', [rawRoll, uid])
+          : null;
+        const safeRoll =
+          rawRoll && !rollConflict
+            ? rawRoll
+            : existingByEmail?.roll_number ||
+              (resolvedRole === 'admin' ? `ADMIN-${uid.slice(-4)}` : generateUniqueRollNumber());
+        const gateToken = `GATE-${safeRoll.replace(/[^0-9]/g, '').slice(-6) || '100001'}`;
+        db.run(
+          `INSERT INTO users (
+            id, name, email, mobile, roll_number, role, status,
+            admit_card_enabled, email_verified, entry_token, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            name = COALESCE(NULLIF(excluded.name, ''), users.name),
+            mobile = COALESCE(NULLIF(excluded.mobile, ''), users.mobile),
+            roll_number = COALESCE(NULLIF(users.roll_number, ''), excluded.roll_number),
+            role = excluded.role,
+            status = excluded.status,
+            email_verified = CASE WHEN users.email_verified = 1 THEN 1 ELSE excluded.email_verified END,
+            updated_at = excluded.updated_at`,
+          [
+            uid,
+            uName,
+            uEmail,
+            u.mobile || '',
+            safeRoll,
+            resolvedRole,
+            u.status === 'inactive' ? 'inactive' : 'active',
+            u.emailVerified === false || u.email_verified === 0 ? 0 : 1,
+            gateToken,
+            u.created_at || now,
+            u.updated_at || now,
+          ]
+        );
+        restoredCounts.users++;
+      }
+
+      for (const att of attemptsList) {
+        const aid = String(att?.id || '').trim();
+        const eid = String(att?.exam_id || '').trim();
+        const sid = String(att?.student_id || '').trim();
+        const st = String(att?.status || '').trim();
+        if (!aid || !eid || !sid || !['in_progress', 'completed', 'submitted', 'terminated'].includes(st)) continue;
+        const normStatus = st === 'submitted' ? 'completed' : st;
+        db.run(
+          `INSERT INTO exam_attempts (id, exam_id, student_id, status, start_time, end_time, tab_switches, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             status = CASE WHEN exam_attempts.status = 'completed' THEN 'completed' ELSE excluded.status END,
+             end_time = COALESCE(exam_attempts.end_time, excluded.end_time),
+             tab_switches = MAX(COALESCE(exam_attempts.tab_switches, 0), COALESCE(excluded.tab_switches, 0))`,
+          [
+            aid,
+            eid,
+            sid,
+            normStatus,
+            att.start_time || now,
+            att.end_time || null,
+            Number(att.tab_switches || 0),
+            att.created_at || att.start_time || now,
+          ]
+        );
+        restoredCounts.exam_attempts++;
+      }
+
+      for (const resRow of resultsList) {
+        const rid = String(resRow?.id || '').trim();
+        const aid = String(resRow?.attempt_id || '').trim();
+        const eid = String(resRow?.exam_id || '').trim();
+        const sid = String(resRow?.student_id || '').trim();
+        if (!rid || !aid || !eid || !sid) continue;
+        db.run(
+          `INSERT OR IGNORE INTO results (
+            id, attempt_id, exam_id, student_id, total_questions, total_marks, attempted,
+            correct, wrong, unanswered, marks_obtained, negative_marks_deducted, final_score,
+            percentage, accuracy, time_taken_seconds, rank, is_published, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            rid,
+            aid,
+            eid,
+            sid,
+            Number(resRow.total_questions || 0),
+            Number(resRow.total_marks || 0),
+            Number(resRow.attempted || 0),
+            Number(resRow.correct || 0),
+            Number(resRow.wrong || 0),
+            Number(resRow.unanswered || 0),
+            Number(resRow.marks_obtained ?? resRow.final_score ?? 0),
+            Number(resRow.negative_marks_deducted || 0),
+            Number(resRow.final_score ?? 0),
+            Number(resRow.percentage ?? 0),
+            Number(resRow.accuracy ?? 0),
+            Number(resRow.time_taken_seconds || 0),
+            Number(resRow.rank || 1),
+            resRow.is_published === 0 || resRow.is_published === false ? 0 : 1,
+            resRow.created_at || now,
+          ]
+        );
+        restoredCounts.results++;
+      }
+
+      for (const [k, v] of Object.entries(settingsObj)) {
+        if (!k || k === 'synced_at' || k.startsWith('smtp_') || k.startsWith('firebase_')) continue;
+        if (v === undefined || v === null) continue;
+        db.run(
+          'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+          [k, String(v)]
+        );
+        restoredCounts.settings++;
+      }
+
+      db.run('COMMIT;');
+      persistDbImmediate();
+      res.json({ success: true, restoredCounts });
+    } catch (err: any) {
+      try {
+        db.run('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      console.error('[Firebase Hydrate Error]', err);
+      res.status(500).json({ error: err?.message || 'Failed to restore cloud data into local database' });
+    }
+  });
+
+  // -------------------- FIRESTORE PUBLIC AUTO-RESTORE & STARTUP BOOTSTRAP --------------------
+  const fromFirestoreValue = (v: any): any => {
+    if (!v || typeof v !== 'object') return null;
+    if ('stringValue' in v) return String(v.stringValue);
+    if ('integerValue' in v) return Number(v.integerValue);
+    if ('doubleValue' in v) return Number(v.doubleValue);
+    if ('booleanValue' in v) return Boolean(v.booleanValue);
+    if ('nullValue' in v) return null;
+    if ('timestampValue' in v) return String(v.timestampValue);
+    if ('arrayValue' in v) {
+      const vals = v.arrayValue?.values;
+      return Array.isArray(vals) ? vals.map(fromFirestoreValue) : [];
+    }
+    if ('mapValue' in v) {
+      const out: Record<string, any> = {};
+      const fields = v.mapValue?.fields || {};
+      for (const [k, fv] of Object.entries(fields)) {
+        out[k] = fromFirestoreValue(fv);
+      }
+      return out;
+    }
+    return null;
+  };
+
+  const firestoreDocToObject = (doc: any): Record<string, any> | null => {
+    if (!doc || typeof doc !== 'object' || !doc.name) return null;
+    const id = String(doc.name).split('/').pop() || '';
+    if (!id) return null;
+    const out: Record<string, any> = { id };
+    const fields = doc.fields || {};
+    for (const [k, fv] of Object.entries(fields)) {
+      out[k] = fromFirestoreValue(fv);
+    }
+    return out;
+  };
+
+  const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs: number) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const applyPublicRestoreToSqlite = (examsList: any[], questionsList: any[]) => {
+    const now = new Date().toISOString();
+    const restoredCounts = { exams: 0, questions: 0, exam_questions: 0 };
+
+    db.run('BEGIN TRANSACTION;');
+    try {
+      const fallbackSubjectId =
+        dbGet<{ id: string }>('SELECT id FROM subjects ORDER BY rowid ASC LIMIT 1')?.id || 'sub_gs';
+
+      for (const q of questionsList) {
+        const qid = String(q?.id || '').trim();
+        const qEn = String(q?.question_en || q?.question_hi || '').trim();
+        if (!qid || !qEn) continue;
+
+        const existingQ = dbGet<{ id: string }>('SELECT id FROM questions WHERE id = ?', [qid]);
+        if (existingQ) continue;
+
+        const cleanSupportingJson = (() => {
+          if (!q.supporting_images_json && !Array.isArray(q.supporting_images)) return null;
+          try {
+            const arr = Array.isArray(q.supporting_images)
+              ? q.supporting_images
+              : JSON.parse(String(q.supporting_images_json));
+            if (!Array.isArray(arr)) return null;
+            const filtered = arr
+              .map((u: any) => String(u || '').trim())
+              .filter((u: string) => Boolean(u) && !u.toLowerCase().startsWith('data:'));
+            return filtered.length > 0 ? JSON.stringify(filtered) : null;
+          } catch {
+            return null;
+          }
+        })();
+
+        db.run(
+          `INSERT OR IGNORE INTO questions (
+            id, question_id_code, subject_id, topic_id, subtopic,
+            question_en, question_hi,
+            option_a_en, option_a_hi, option_b_en, option_b_hi,
+            option_c_en, option_c_hi, option_d_en, option_d_hi,
+            option_a_image_url, option_b_image_url, option_c_image_url, option_d_image_url,
+            image_url, supporting_images_json,
+            image_drive_file_id, option_a_drive_file_id, option_b_drive_file_id,
+            option_c_drive_file_id, option_d_drive_file_id,
+            has_diagram, correct_answer, difficulty, marks, negative_marks,
+            explanation, explanation_en, explanation_hi,
+            source_type, verification_status, language_mode,
+            exam_category, pyq_year, shift,
+            source_document_id, original_filename, source_document_drive_id, source_page_number,
+            question_origin_category, exam_pattern_id, translation_status, parent_question_id,
+            content_hash, created_at
+          ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?,
+            ?, ?, ?,
+            ?, ?,
+            ?, 'PENDING', ?, ?, ?,
+            '', '', '',
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?
+          )`,
+          [
+            qid,
+            q.question_id_code || null,
+            String(q.subject_id || '').trim() || fallbackSubjectId,
+            q.topic_id || null,
+            q.subtopic || null,
+            qEn,
+            q.question_hi || '',
+            q.option_a_en || '',
+            q.option_a_hi || '',
+            q.option_b_en || '',
+            q.option_b_hi || '',
+            q.option_c_en || '',
+            q.option_c_hi || '',
+            q.option_d_en || '',
+            q.option_d_hi || '',
+            q.option_a_image_url || null,
+            q.option_b_image_url || null,
+            q.option_c_image_url || null,
+            q.option_d_image_url || null,
+            q.image_url || null,
+            cleanSupportingJson,
+            q.image_drive_file_id || null,
+            q.option_a_drive_file_id || null,
+            q.option_b_drive_file_id || null,
+            q.option_c_drive_file_id || null,
+            q.option_d_drive_file_id || null,
+            q.has_diagram || cleanSupportingJson ? 1 : 0,
+            q.difficulty || 'medium',
+            Number(q.marks ?? 1),
+            Number(q.negative_marks ?? 0.25),
+            q.source_type || 'manual',
+            q.verification_status || 'admin_verified',
+            q.language_mode || 'bilingual',
+            q.exam_category || null,
+            q.pyq_year || null,
+            q.shift || null,
+            q.source_document_id || null,
+            q.original_filename || null,
+            q.source_document_drive_id || null,
+            q.source_page_number !== undefined && q.source_page_number !== null ? Number(q.source_page_number) : null,
+            q.question_origin_category || null,
+            q.exam_pattern_id || null,
+            q.translation_status || null,
+            q.parent_question_id || null,
+            q.content_hash || null,
+            q.created_at || now,
+          ]
+        );
+        restoredCounts.questions++;
+      }
+
+      for (const e of examsList) {
+        const eid = String(e?.id || '').trim();
+        const ename = String(e?.name || '').trim();
+        if (!eid || !ename) continue;
+        if (!['live', 'scheduled'].includes(String(e.status || ''))) continue;
+
+        const existingExam = dbGet<{ id: string }>('SELECT id FROM exams WHERE id = ?', [eid]);
+        const qIds: string[] = Array.isArray(e.question_ids)
+          ? e.question_ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+          : [];
+        const totalQ = Number(e.total_questions || qIds.length || 0);
+
+        if (!existingExam) {
+          db.run(
+            `INSERT OR IGNORE INTO exams (
+              id, name, exam_code, exam_category, exam_type, description, subject_id,
+              sub_exam, pyq_year, exam_date, shift, tier,
+              total_questions, total_marks, passing_marks,
+              duration_minutes, positive_marks, negative_marks, language_mode, difficulty_level,
+              exam_mode, start_datetime, end_datetime, status, instructions, is_active, is_locked,
+              results_published, admit_card_enabled, allow_reattempt, max_attempts,
+              require_gate_verification, calculator_enabled, created_at
+            ) VALUES (
+              ?, ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?,
+              ?, ?, ?,
+              ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?,
+              ?, ?, ?
+            )`,
+            [
+              eid,
+              ename,
+              e.exam_code || null,
+              e.exam_category || e.category || null,
+              e.exam_type || 'Mock Test',
+              e.description || null,
+              e.subject_id || null,
+              e.sub_exam || null,
+              e.pyq_year || null,
+              e.exam_date || null,
+              e.shift || null,
+              e.tier || null,
+              totalQ,
+              Number(e.total_marks ?? totalQ),
+              Number(e.passing_marks ?? 33),
+              Number(e.duration_minutes || 60),
+              Number(e.positive_marks ?? 1),
+              Number(e.negative_marks ?? 0.25),
+              e.language_mode || 'bilingual',
+              e.difficulty_level || 'Mixed',
+              e.exam_mode || 'Full Test',
+              e.start_datetime || now,
+              e.end_datetime || new Date(Date.now() + 365 * 86400000).toISOString(),
+              e.status,
+              e.instructions || 'Standard CBT instructions apply.',
+              e.is_active === 0 || e.is_active === false ? 0 : 1,
+              e.is_locked === 1 || e.is_locked === true ? 1 : 0,
+              e.results_published === 0 || e.results_published === false ? 0 : 1,
+              e.admit_card_enabled === 0 || e.admit_card_enabled === false ? 0 : 1,
+              e.allow_reattempt === 0 || e.allow_reattempt === false ? 0 : 1,
+              Number(e.max_attempts || 0),
+              e.require_gate_verification ? 1 : 0,
+              e.calculator_enabled === 0 || e.calculator_enabled === false ? 0 : 1,
+              e.created_at || now,
+            ]
+          );
+          restoredCounts.exams++;
+        }
+
+        const existingLinkCount =
+          dbGet<{ c: number }>('SELECT COUNT(*) as c FROM exam_questions WHERE exam_id = ?', [eid])?.c || 0;
+        if (qIds.length > 0 && existingLinkCount === 0) {
+          qIds.forEach((qId, idx) => {
+            const hasQ = dbGet<{ id: string }>('SELECT id FROM questions WHERE id = ?', [qId]);
+            if (hasQ) {
+              db.run(
+                'INSERT OR IGNORE INTO exam_questions (id, exam_id, question_id, order_index) VALUES (?, ?, ?, ?)',
+                [makeId('eq'), eid, qId, idx]
+              );
+              restoredCounts.exam_questions++;
+            }
+          });
+        }
+      }
+
+      db.run('COMMIT;');
+      persistDbImmediate();
+      return restoredCounts;
+    } catch (err) {
+      try {
+        db.run('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  };
+
+  let inFlightFirestoreBootstrap: Promise<void> | null = null;
+  let lastBootstrapAttemptAt = 0;
+
+  const autoBootstrapExamsFromFirestore = async (force = false): Promise<void> => {
+    if (inFlightFirestoreBootstrap) {
+      return inFlightFirestoreBootstrap;
+    }
+    if (!force && Date.now() - lastBootstrapAttemptAt < 10_000) {
+      return;
+    }
+    lastBootstrapAttemptAt = Date.now();
+
+    inFlightFirestoreBootstrap = (async () => {
+      try {
+        const localSetting = String(getSetting('student_auto_restore', 'true')).trim().toLowerCase();
+        if (!force && (localSetting === 'false' || localSetting === 'inactive')) {
+          return;
+        }
+
+        const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+        if (!fs.existsSync(configPath)) return;
+        const cfg = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        const projectId = String(cfg?.projectId || '').trim();
+        const databaseId = String(cfg?.firestoreDatabaseId || '(default)').trim() || '(default)';
+        if (!projectId) return;
+
+        const docsBase = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+
+        // 1. Check remote Admin toggle settings/public.student_auto_restore
+        try {
+          const settingsRes = await fetchWithTimeout(`${docsBase}/settings/public`, { method: 'GET' }, 6000);
+          if (settingsRes.ok) {
+            const settingsDoc = await settingsRes.json();
+            const parsed = firestoreDocToObject(settingsDoc);
+            const rawToggle = parsed?.student_auto_restore;
+            if (rawToggle !== undefined && rawToggle !== null) {
+              const toggleStr = String(rawToggle).trim().toLowerCase();
+              if (rawToggle === false || toggleStr === 'false' || toggleStr === 'inactive') {
+                setSetting('student_auto_restore', 'false');
+                return;
+              }
+              setSetting('student_auto_restore', 'true');
+            }
+          }
+        } catch {
+          // If settings/public fetch fails transiently, continue safely if local isn't disabled
+        }
+
+        // 2. Query published exams via Firestore REST :runQuery (never exposes private collections)
+        const examsRes = await fetchWithTimeout(
+          `${docsBase}:runQuery`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              structuredQuery: {
+                from: [{ collectionId: 'exams' }],
+                limit: 500,
+              },
+            }),
+          },
+          10000
+        );
+        if (!examsRes.ok) {
+          console.warn(`[Auto-Bootstrap] Firestore exams :runQuery failed with HTTP ${examsRes.status}`);
+          return;
+        }
+        const examRows: any[] = await examsRes.json();
+        const activeExams = examRows
+          .map((row) => firestoreDocToObject(row?.document))
+          .filter((e): e is Record<string, any> => Boolean(e && e.id && e.name))
+          .filter((e) => ['live', 'scheduled'].includes(String(e.status || '')))
+          .filter((e) => e.is_active !== 0 && e.is_active !== false);
+
+        if (activeExams.length === 0) return;
+
+        // 3. Only fetch public_exam_questions when at least one published exam is missing or unlinked locally
+        const needsQuestions = activeExams.some((e) => {
+          const exists = dbGet<{ id: string }>('SELECT id FROM exams WHERE id = ?', [e.id]);
+          if (!exists) return true;
+          const linkCount = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM exam_questions WHERE exam_id = ?', [e.id])?.c || 0;
+          return linkCount === 0;
+        });
+
+        if (!needsQuestions) {
+          return;
+        }
+
+        const qRes = await fetchWithTimeout(
+          `${docsBase}:runQuery`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              structuredQuery: {
+                from: [{ collectionId: 'public_exam_questions' }],
+                limit: 5000,
+              },
+            }),
+          },
+          15000
+        );
+        if (!qRes.ok) {
+          console.warn(`[Auto-Bootstrap] Firestore public_exam_questions :runQuery failed with HTTP ${qRes.status}`);
+          return;
+        }
+        const qRows: any[] = await qRes.json();
+        const publicQuestions = qRows
+          .map((row) => firestoreDocToObject(row?.document))
+          .filter((q): q is Record<string, any> => Boolean(q && q.id));
+
+        const restoredCounts = applyPublicRestoreToSqlite(activeExams, publicQuestions);
+        if (restoredCounts.exams > 0 || restoredCounts.questions > 0 || restoredCounts.exam_questions > 0) {
+          console.log(
+            `[Auto-Bootstrap] Restored ${restoredCounts.exams} exam(s), ${restoredCounts.questions} question(s), ${restoredCounts.exam_questions} link(s) from Firestore.`
+          );
+        }
+      } catch (err: any) {
+        console.warn('[Auto-Bootstrap] Startup restore skipped:', err?.message || err);
+      } finally {
+        inFlightFirestoreBootstrap = null;
+      }
+    })();
+
+    return inFlightFirestoreBootstrap;
+  };
+
+  // Safe student-triggered auto-restore: only inserts missing published exams & sanitized questions
+  // (never overwrites existing admin data; stores correct_answer = 'PENDING' until Admin hydrates real keys).
+  app.post('/api/firebase/student-restore', requireAuth, (req, res) => {
+    const body = req.body || {};
+    const examsList: any[] = Array.isArray(body.exams) ? body.exams : [];
+    const questionsList: any[] = Array.isArray(body.questions) ? body.questions : [];
+    try {
+      const restoredCounts = applyPublicRestoreToSqlite(examsList, questionsList);
+      res.json({ success: true, restoredCounts });
+    } catch (err: any) {
+      console.error('[Student Restore Error]', err);
+      res.status(500).json({ error: err?.message || 'Failed to auto-restore published exams' });
+    }
+  });
+
+  // Restore the authenticated student's OWN attempts & scorecards from Firestore into local SQLite
+  app.post('/api/firebase/student-restore-history', requireAuth, (req: AuthedRequest, res) => {
+    const studentId = req.auth?.id;
+    if (!studentId) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const body = req.body || {};
+    const attemptsList: any[] = Array.isArray(body.exam_attempts) ? body.exam_attempts : [];
+    const resultsList: any[] = Array.isArray(body.results) ? body.results : [];
+    const now = new Date().toISOString();
+    const restored = { exam_attempts: 0, results: 0 };
+
+    try {
+      db.run('BEGIN TRANSACTION;');
+      for (const att of attemptsList) {
+        const aid = String(att?.id || '').trim();
+        const eid = String(att?.exam_id || '').trim();
+        const attSid = String(att?.student_id || '').trim();
+        const st = String(att?.status || '').trim();
+        if (!aid || !eid || attSid !== studentId) continue;
+        if (!['in_progress', 'completed', 'submitted', 'terminated'].includes(st)) continue;
+        const normStatus = st === 'submitted' ? 'completed' : st;
+        db.run(
+          `INSERT OR IGNORE INTO exam_attempts (id, exam_id, student_id, status, start_time, end_time, tab_switches, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            aid,
+            eid,
+            studentId,
+            normStatus,
+            att.start_time || now,
+            att.end_time || null,
+            Number(att.tab_switches || 0),
+            att.created_at || att.start_time || now,
+          ]
+        );
+        restored.exam_attempts++;
+      }
+
+      for (const r of resultsList) {
+        const rid = String(r?.id || '').trim();
+        const aid = String(r?.attempt_id || '').trim();
+        const eid = String(r?.exam_id || '').trim();
+        const resSid = String(r?.student_id || '').trim();
+        if (!rid || !aid || !eid || resSid !== studentId) continue;
+        db.run(
+          `INSERT OR IGNORE INTO results (
+            id, attempt_id, exam_id, student_id, total_questions, total_marks, attempted,
+            correct, wrong, unanswered, marks_obtained, negative_marks_deducted, final_score,
+            percentage, accuracy, time_taken_seconds, rank, is_published, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            rid,
+            aid,
+            eid,
+            studentId,
+            Number(r.total_questions || 0),
+            Number(r.total_marks || 0),
+            Number(r.attempted || 0),
+            Number(r.correct || 0),
+            Number(r.wrong || 0),
+            Number(r.unanswered || 0),
+            Number(r.marks_obtained ?? r.final_score ?? 0),
+            Number(r.negative_marks_deducted || 0),
+            Number(r.final_score ?? 0),
+            Number(r.percentage ?? 0),
+            Number(r.accuracy ?? 0),
+            Number(r.time_taken_seconds || 0),
+            Number(r.rank || 1),
+            r.is_published === 0 || r.is_published === false ? 0 : 1,
+            r.created_at || now,
+          ]
+        );
+        restored.results++;
+      }
+
+      db.run('COMMIT;');
+      persistDbImmediate();
+      res.json({ success: true, restored });
+    } catch (err: any) {
+      try {
+        db.run('ROLLBACK;');
+      } catch {
+        // ignore
+      }
+      console.error('[Student History Restore Error]', err);
+      res.status(500).json({ error: err?.message || 'Failed to restore candidate history' });
+    }
+  });
+
+  // -------------------- LOCAL FULL BACKUP & RESTORE (100% FREE, 0 FIREBASE READS/WRITES) --------------------
+  const csvEscape = (value: any): string => {
+    if (value === null || value === undefined) return '';
+    const str = String(value);
+    if (/[",\r\n]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  };
+
+  app.get('/api/backup/stats', requireAdmin, (_req, res) => {
+    try {
+      res.json({
+        subjects: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM subjects')?.c || 0,
+        topics: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM topics')?.c || 0,
+        questions: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM questions')?.c || 0,
+        exams: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM exams')?.c || 0,
+        exam_questions: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM exam_questions')?.c || 0,
+        students: dbGet<{ c: number }>("SELECT COUNT(*) as c FROM users WHERE role = 'student'")?.c || 0,
+        exam_attempts: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM exam_attempts')?.c || 0,
+        results: dbGet<{ c: number }>('SELECT COUNT(*) as c FROM results')?.c || 0,
+        db_size_bytes: fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).size : 0,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to read backup stats' });
+    }
+  });
+
+  app.get('/api/backup/export-json', requireAdmin, (_req, res) => {
+    try {
+      const subjects = dbAll<any>('SELECT * FROM subjects ORDER BY created_at ASC');
+      const topics = dbAll<any>('SELECT * FROM topics ORDER BY created_at ASC');
+      const questions = dbAll<any>('SELECT * FROM questions ORDER BY created_at ASC');
+      const exams = dbAll<any>('SELECT * FROM exams ORDER BY created_at ASC');
+      const examQuestions = dbAll<any>('SELECT * FROM exam_questions ORDER BY exam_id ASC, order_index ASC');
+      const users = dbAll<any>('SELECT * FROM users ORDER BY created_at ASC');
+      const examAttempts = dbAll<any>('SELECT * FROM exam_attempts ORDER BY created_at ASC');
+      const answers = dbAll<any>('SELECT * FROM answers ORDER BY updated_at ASC');
+      const results = dbAll<any>('SELECT * FROM results ORDER BY created_at ASC');
+      const candidateVerifications = dbAll<any>('SELECT * FROM candidate_verifications ORDER BY created_at ASC');
+      const approvedAdminEmails = dbAll<any>('SELECT * FROM approved_admin_emails ORDER BY created_at ASC');
+
+      const safeSettingKeys = new Set([
+        'site_title',
+        'default_exam_duration',
+        'default_marks',
+        'default_negative_marks',
+        'allow_student_registration',
+        'show_result_immediately',
+        'student_calculator_enabled',
+        'student_reg_otp_enabled',
+        'student_auto_restore',
+        'exam_access_mode',
+        'require_gate_verification',
+      ]);
+      const allSettings = dbAll<{ key: string; value: string }>('SELECT key, value FROM settings');
+      const settings: Record<string, string> = {};
+      for (const row of allSettings) {
+        if (safeSettingKeys.has(row.key)) {
+          settings[row.key] = row.value;
+        }
+      }
+
+      const payload = {
+        backup_version: 2,
+        exported_at: new Date().toISOString(),
+        source: 'pariksha-cbt-local-sqlite',
+        counts: {
+          subjects: subjects.length,
+          topics: topics.length,
+          questions: questions.length,
+          exams: exams.length,
+          exam_questions: examQuestions.length,
+          users: users.length,
+          exam_attempts: examAttempts.length,
+          answers: answers.length,
+          results: results.length,
+          candidate_verifications: candidateVerifications.length,
+          approved_admin_emails: approvedAdminEmails.length,
+        },
+        subjects,
+        topics,
+        questions,
+        exams,
+        exam_questions: examQuestions,
+        users,
+        exam_attempts: examAttempts,
+        answers,
+        results,
+        candidate_verifications: candidateVerifications,
+        approved_admin_emails: approvedAdminEmails,
+        settings,
+      };
+
+      const dateTag = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="pariksha-cbt-backup-${dateTag}.json"`);
+      res.send(JSON.stringify(payload, null, 2));
+    } catch (err: any) {
+      console.error('[Backup Export JSON Error]', err);
+      res.status(500).json({ error: err?.message || 'Failed to export JSON backup' });
+    }
+  });
+
+  app.get('/api/backup/export-csv', requireAdmin, (_req, res) => {
+    try {
+      const rows = dbAll<any>(
+        `SELECT q.*, s.name as subject_name, t.name as topic_name
+         FROM questions q
+         LEFT JOIN subjects s ON q.subject_id = s.id
+         LEFT JOIN topics t ON q.topic_id = t.id
+         ORDER BY q.created_at ASC`
+      );
+
+      const headers = [
+        'id',
+        'question_id_code',
+        'subject_name',
+        'topic_name',
+        'exam_category',
+        'pyq_year',
+        'shift',
+        'difficulty',
+        'marks',
+        'negative_marks',
+        'question_en',
+        'question_hi',
+        'option_a_en',
+        'option_a_hi',
+        'option_b_en',
+        'option_b_hi',
+        'option_c_en',
+        'option_c_hi',
+        'option_d_en',
+        'option_d_hi',
+        'correct_answer',
+        'explanation_en',
+        'explanation_hi',
+        'image_url',
+        'option_a_image_url',
+        'option_b_image_url',
+        'option_c_image_url',
+        'option_d_image_url',
+        'source_type',
+        'created_at',
+      ];
+
+      const lines = [headers.join(',')];
+      for (const r of rows) {
+        lines.push(headers.map((h) => csvEscape(r[h])).join(','));
+      }
+
+      const dateTag = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="pariksha-cbt-questions-${dateTag}.csv"`);
+      // Prepend UTF-8 BOM so Hindi renders cleanly in Microsoft Excel
+      res.send('\uFEFF' + lines.join('\r\n'));
+    } catch (err: any) {
+      console.error('[Backup Export CSV Error]', err);
+      res.status(500).json({ error: err?.message || 'Failed to export CSV backup' });
+    }
+  });
+
+  app.post('/api/backup/import-json', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    const data = body.backup && typeof body.backup === 'object' ? body.backup : body;
+    const overwrite = Boolean(body.overwrite);
+
+    const subjectsList: any[] = Array.isArray(data.subjects) ? data.subjects : [];
+    const topicsList: any[] = Array.isArray(data.topics) ? data.topics : [];
+    const questionsList: any[] = Array.isArray(data.questions) ? data.questions : [];
+    const examsList: any[] = Array.isArray(data.exams) ? data.exams : [];
+    const examQuestionsList: any[] = Array.isArray(data.exam_questions) ? data.exam_questions : [];
+    const usersList: any[] = Array.isArray(data.users) ? data.users : [];
+    const attemptsList: any[] = Array.isArray(data.exam_attempts) ? data.exam_attempts : [];
+    const answersList: any[] = Array.isArray(data.answers) ? data.answers : [];
+    const resultsList: any[] = Array.isArray(data.results) ? data.results : [];
+    const verifsList: any[] = Array.isArray(data.candidate_verifications) ? data.candidate_verifications : [];
+
+    if (
+      subjectsList.length === 0 &&
+      topicsList.length === 0 &&
+      questionsList.length === 0 &&
+      examsList.length === 0 &&
+      examQuestionsList.length === 0 &&
+      usersList.length === 0 &&
+      attemptsList.length === 0 &&
+      resultsList.length === 0
+    ) {
+      res.status(400).json({ error: 'Invalid or empty backup file. No subjects, questions, exams, or student records found.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const restored = {
+      subjects: 0,
+      topics: 0,
+      questions: 0,
+      exams: 0,
+      exam_questions: 0,
+      users: 0,
+      exam_attempts: 0,
+      answers: 0,
+      results: 0,
+    };
+    const insertVerb = overwrite ? 'INSERT OR REPLACE' : 'INSERT OR IGNORE';
+
+    const getTableCols = (table: string): Set<string> => {
+      try {
+        const resCols = db.exec(`PRAGMA table_info(${table})`);
+        const values = resCols?.[0]?.values || [];
+        return new Set(values.map((r: any) => String(r[1])));
+      } catch {
+        return new Set();
+      }
+    };
+
+    try {
+      db.run('BEGIN TRANSACTION;');
+
+      const subjectCols = getTableCols('subjects');
+      for (const s of subjectsList) {
+        const id = String(s?.id || '').trim();
+        const name = String(s?.name || '').trim();
+        if (!id || !name) continue;
+        const cols = ['id', 'name', 'code', 'description', 'created_at'].filter((c) => subjectCols.has(c));
+        const vals = cols.map((c) => {
+          if (c === 'id') return id;
+          if (c === 'name') return name;
+          if (c === 'created_at') return s.created_at || now;
+          return s[c] ?? null;
+        });
+        db.run(
+          `${insertVerb} INTO subjects (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+          vals
+        );
+        restored.subjects++;
+      }
+
+      const topicCols = getTableCols('topics');
+      for (const t of topicsList) {
+        const id = String(t?.id || '').trim();
+        const name = String(t?.name || '').trim();
+        if (!id || !name) continue;
+        const cols = ['id', 'subject_id', 'name', 'description', 'created_at'].filter((c) => topicCols.has(c));
+        const vals = cols.map((c) => {
+          if (c === 'id') return id;
+          if (c === 'name') return name;
+          if (c === 'created_at') return t.created_at || now;
+          return t[c] ?? null;
+        });
+        db.run(
+          `${insertVerb} INTO topics (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+          vals
+        );
+        restored.topics++;
+      }
+
+      const fallbackSubjectId =
+        dbGet<{ id: string }>('SELECT id FROM subjects ORDER BY rowid ASC LIMIT 1')?.id || 'sub_gs';
+
+      const questionCols = getTableCols('questions');
+      for (const q of questionsList) {
+        const id = String(q?.id || '').trim();
+        const qText = String(q?.question_en || q?.question_hi || '').trim();
+        if (!id || !qText) continue;
+        const keys = Object.keys(q).filter((k) => questionCols.has(k));
+        if (!keys.includes('id')) keys.unshift('id');
+        const vals = keys.map((k) => {
+          if (k === 'id') return id;
+          if (k === 'subject_id') return String(q.subject_id || '').trim() || fallbackSubjectId;
+          if (k === 'created_at') return q.created_at || now;
+          const v = q[k];
+          if (v === undefined) return null;
+          if (typeof v === 'boolean') return v ? 1 : 0;
+          if (v !== null && typeof v === 'object') return JSON.stringify(v);
+          return v;
+        });
+        db.run(
+          `${insertVerb} INTO questions (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`,
+          vals
+        );
+        restored.questions++;
+      }
+
+      const examCols = getTableCols('exams');
+      for (const e of examsList) {
+        const id = String(e?.id || '').trim();
+        const name = String(e?.name || '').trim();
+        if (!id || !name) continue;
+        const keys = Object.keys(e).filter((k) => examCols.has(k));
+        if (!keys.includes('id')) keys.unshift('id');
+        const vals = keys.map((k) => {
+          if (k === 'id') return id;
+          if (k === 'name') return name;
+          if (k === 'created_at') return e.created_at || now;
+          const v = e[k];
+          if (v === undefined) return null;
+          if (typeof v === 'boolean') return v ? 1 : 0;
+          if (v !== null && typeof v === 'object') return JSON.stringify(v);
+          return v;
+        });
+        db.run(
+          `${insertVerb} INTO exams (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`,
+          vals
+        );
+        restored.exams++;
+      }
+
+      for (const eq of examQuestionsList) {
+        const examId = String(eq?.exam_id || '').trim();
+        const questionId = String(eq?.question_id || '').trim();
+        if (!examId || !questionId) continue;
+        const eqId = String(eq?.id || '').trim() || makeId('eq');
+        db.run(
+          `${insertVerb} INTO exam_questions (id, exam_id, question_id, order_index) VALUES (?, ?, ?, ?)`,
+          [eqId, examId, questionId, Number(eq?.order_index ?? 0)]
+        );
+        restored.exam_questions++;
+      }
+
+      const approvedAdminsList: any[] = Array.isArray(data.approved_admin_emails) ? data.approved_admin_emails : [];
+      for (const a of approvedAdminsList) {
+        const email = String(a?.email || '').trim().toLowerCase();
+        if (!email || ADMIN_EMAILS.has(email)) continue;
+        db.run(
+          `${insertVerb} INTO approved_admin_emails (id, email, name, notes, is_active, added_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            String(a?.id || '').trim() || makeId('adm'),
+            email,
+            a?.name || null,
+            a?.notes || null,
+            a?.is_active === false || a?.is_active === 0 ? 0 : 1,
+            a?.added_by || 'Backup Restore',
+            a?.created_at || now,
+            a?.updated_at || now,
+          ]
+        );
+      }
+
+      const userCols = getTableCols('users');
+      for (const u of usersList) {
+        const id = String(u?.id || '').trim();
+        const email = String(u?.email || '').trim().toLowerCase();
+        const name = String(u?.name || '').trim();
+        if (!id || !email || !name) continue;
+        const resolvedRole = isApprovedAdminEmail(email) ? 'admin' : 'student';
+        const keys = Object.keys(u).filter((k) => userCols.has(k));
+        if (!keys.includes('id')) keys.unshift('id');
+        if (!keys.includes('role')) keys.push('role');
+        const vals = keys.map((k) => {
+          if (k === 'id') return id;
+          if (k === 'email') return email;
+          if (k === 'role') return resolvedRole;
+          if (k === 'created_at') return u.created_at || now;
+          const v = u[k];
+          if (v === undefined) return null;
+          if (typeof v === 'boolean') return v ? 1 : 0;
+          return v;
+        });
+        db.run(
+          `${insertVerb} INTO users (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`,
+          vals
+        );
+        restored.users++;
+      }
+
+      const attCols = getTableCols('exam_attempts');
+      for (const att of attemptsList) {
+        const id = String(att?.id || '').trim();
+        const examId = String(att?.exam_id || '').trim();
+        const studentId = String(att?.student_id || '').trim();
+        if (!id || !examId || !studentId) continue;
+        const keys = Object.keys(att).filter((k) => attCols.has(k));
+        if (!keys.includes('id')) keys.unshift('id');
+        const vals = keys.map((k) => (att[k] === undefined ? null : att[k]));
+        db.run(
+          `${insertVerb} INTO exam_attempts (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`,
+          vals
+        );
+        restored.exam_attempts++;
+      }
+
+      const ansCols = getTableCols('answers');
+      for (const ans of answersList) {
+        const id = String(ans?.id || '').trim();
+        const attemptId = String(ans?.attempt_id || '').trim();
+        const questionId = String(ans?.question_id || '').trim();
+        if (!id || !attemptId || !questionId) continue;
+        const keys = Object.keys(ans).filter((k) => ansCols.has(k));
+        if (!keys.includes('id')) keys.unshift('id');
+        const vals = keys.map((k) => (ans[k] === undefined ? null : ans[k]));
+        db.run(
+          `${insertVerb} INTO answers (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`,
+          vals
+        );
+        restored.answers++;
+      }
+
+      const resCols = getTableCols('results');
+      for (const r of resultsList) {
+        const id = String(r?.id || '').trim();
+        const attemptId = String(r?.attempt_id || '').trim();
+        const examId = String(r?.exam_id || '').trim();
+        const studentId = String(r?.student_id || '').trim();
+        if (!id || !attemptId || !examId || !studentId) continue;
+        const keys = Object.keys(r).filter((k) => resCols.has(k));
+        if (!keys.includes('id')) keys.unshift('id');
+        const vals = keys.map((k) => (r[k] === undefined ? null : r[k]));
+        db.run(
+          `${insertVerb} INTO results (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`,
+          vals
+        );
+        restored.results++;
+      }
+
+      const verifCols = getTableCols('candidate_verifications');
+      for (const cv of verifsList) {
+        const id = String(cv?.id || '').trim();
+        const examId = String(cv?.exam_id || '').trim();
+        const studentId = String(cv?.student_id || '').trim();
+        if (!id || !examId || !studentId) continue;
+        const keys = Object.keys(cv).filter((k) => verifCols.has(k));
+        if (!keys.includes('id')) keys.unshift('id');
+        const vals = keys.map((k) => (cv[k] === undefined ? null : cv[k]));
+        db.run(
+          `${insertVerb} INTO candidate_verifications (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`,
+          vals
+        );
+      }
+
+      db.run('COMMIT;');
+      persistDbImmediate();
+      res.json({ success: true, restored, overwrite });
+    } catch (err: any) {
+      try {
+        db.run('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      console.error('[Backup Import JSON Error]', err);
+      res.status(500).json({ error: err?.message || 'Failed to restore backup file' });
+    }
   });
 
   // -------------------- AI PYQ MANAGER & MASTER QUESTION HUB --------------------
@@ -5142,7 +9720,26 @@ async function createApp() {
 
   app.post('/api/pyq/save', requireAdmin, (req, res) => {
     try {
-      const { questions, exam_category, pyq_year, source_type, source_document_url, create_exam } = req.body || {};
+      const {
+        questions,
+        exam_category,
+        pyq_year,
+        exam_date,
+        shift,
+        tier,
+        source_type,
+        source_document_url,
+        create_exam,
+        folder_id,
+        folder_name,
+        file_id,
+        file_name,
+        original_filename,
+        total_marks,
+        publish_status,
+        start_datetime,
+        end_datetime,
+      } = req.body || {};
       const qList: any[] = Array.isArray(questions) ? questions : [];
       if (qList.length === 0) {
         res.status(400).json({ error: 'No questions provided to save.' });
@@ -5153,12 +9750,10 @@ async function createApp() {
 
       db.run('BEGIN TRANSACTION');
       try {
-        let totalQ = dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM questions')?.cnt || 0;
         for (const q of qList) {
           const sub = findOrCreateSubject(q.subject_name, undefined, q.subject_id);
           const topId = findOrCreateTopic(sub.id, q.topic_name);
           const qId = makeId('q');
-          totalQ++;
           const exCat = q.pyq_exam || exam_category || 'General PYQ';
           const exYr = q.pyq_year || pyq_year || null;
           const imgUrl = persistOrSanitizeBulkImageUrl(q.image_url, true);
@@ -5179,32 +9774,35 @@ async function createApp() {
               language_mode, exam_category, pyq_year, shift, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai_verified', ?, ?, ?, 'bilingual', ?, ?, ?, ?)`,
             [
-              qId, `BDC-Q${String(totalQ).padStart(4, '0')}`, sub.id, topId,
+              qId, getNextQuestionCode(), sub.id, topId,
               q.question_en || q.question_hi || '', q.question_hi || '',
-              q.option_a_en || q.option_a_hi || 'Option A', q.option_a_hi || '',
-              q.option_b_en || q.option_b_hi || 'Option B', q.option_b_hi || '',
-              q.option_c_en || q.option_c_hi || 'Option C', q.option_c_hi || '',
-              q.option_d_en || q.option_d_hi || 'Option D', q.option_d_hi || '',
+              q.option_a_en || q.option_a_hi || (optAImg ? '' : 'Option A'), q.option_a_hi || '',
+              q.option_b_en || q.option_b_hi || (optBImg ? '' : 'Option B'), q.option_b_hi || '',
+              q.option_c_en || q.option_c_hi || (optCImg ? '' : 'Option C'), q.option_c_hi || '',
+              q.option_d_en || q.option_d_hi || (optDImg ? '' : 'Option D'), q.option_d_hi || '',
               imgUrl, optAImg, optBImg, optCImg, optDImg,
               (imgUrl || optAImg || optBImg || optCImg || optDImg || q.has_diagram) ? 1 : 0,
               normalizeAnswerLetter(q.correct_answer) || 'A', q.difficulty || 'medium',
               Number(q.marks) || 2, Number(q.negative_marks ?? 0.5),
               q.explanation || q.explanation_en || '', q.explanation_en || q.explanation || '', q.explanation_hi || '',
               source_type || 'official_pyq', exCat, exYr, source_document_url || null,
-              exCat, exYr, q.pyq_shift || null, now,
+              exCat, exYr, shift || q.pyq_shift || null, now,
             ]
           );
           savedIds.push(qId);
         }
 
+        const explicitPyqTotalMarks = Number(create_exam?.total_marks ?? total_marks) > 0
+          ? Number(create_exam?.total_marks ?? total_marks)
+          : null;
         let createdExamId: string | null = null;
         if (create_exam) {
           createdExamId = makeId('exam');
           db.run(
             `INSERT INTO exams (
               id, name, exam_category, description, duration_minutes, total_questions, total_marks,
-              negative_marks, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              negative_marks, start_datetime, end_datetime, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               createdExamId,
               create_exam.name || 'PYQ Mock Assessment',
@@ -5212,9 +9810,11 @@ async function createApp() {
               create_exam.description || 'Official PYQ Mock Paper',
               Number(create_exam.duration_minutes) || 60,
               savedIds.length,
-              Number(create_exam.total_marks) || savedIds.length * 2,
+              explicitPyqTotalMarks ?? savedIds.length * 2,
               Number(create_exam.negative_marks ?? 0.5),
-              create_exam.status || 'live',
+              create_exam.start_datetime || start_datetime || now,
+              create_exam.end_datetime || end_datetime || new Date(Date.now() + 365 * 86400000).toISOString(),
+              create_exam.status || publish_status || 'draft',
               now,
             ]
           );
@@ -5231,12 +9831,48 @@ async function createApp() {
         persistDbImmediate();
 
         const savedQuestions = fetchQuestionsByIds(savedIds);
-        const savedExam = createdExamId ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [createdExamId]) : null;
+        const vaultInfo = autoOrganizeIntoVault({
+          questionIds: savedIds,
+          folderId: folder_id || null,
+          folderName: folder_name || null,
+          fileId: file_id || null,
+          fileName: file_name || null,
+          originalFilename: original_filename || null,
+          sourceType: source_type || 'official_pyq',
+          sourceExam: exam_category || qList[0]?.pyq_exam || null,
+          sourceYear: pyq_year || qList[0]?.pyq_year || null,
+          examDate: exam_date || null,
+          shift: shift || null,
+          tier: tier || null,
+          linkedExamId: createdExamId || null,
+          totalMarks: explicitPyqTotalMarks,
+          publishStatus: create_exam?.status || publish_status || null,
+          startDatetime: create_exam?.start_datetime || start_datetime || null,
+          endDatetime: create_exam?.end_datetime || end_datetime || null,
+        });
+        if (vaultInfo) persistDbImmediate();
+        const rawSavedExam = createdExamId
+          ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [createdExamId])
+          : vaultInfo?.file?.published_exam_id
+          ? dbGet<any>('SELECT * FROM exams WHERE id = ?', [vaultInfo.file.published_exam_id])
+          : null;
+        const savedExam = rawSavedExam
+          ? {
+              ...rawSavedExam,
+              question_ids: dbAll<{ question_id: string }>(
+                'SELECT question_id FROM exam_questions WHERE exam_id = ? ORDER BY order_index ASC, rowid ASC',
+                [rawSavedExam.id]
+              ).map((r) => r.question_id),
+            }
+          : null;
 
         res.json({
           saved_count: savedIds.length,
-          exam_id: createdExamId,
+          exam_id: createdExamId || vaultInfo?.file?.published_exam_id || null,
           exam: savedExam,
+          vault_folder: vaultInfo?.folder || null,
+          vault_file: vaultInfo?.file || null,
+          vault_question_ids: vaultInfo?.question_ids || undefined,
           questions: savedQuestions,
           question_ids: savedIds,
           message: `Saved ${savedIds.length} bilingual questions into "${exam_category || 'PYQ'}" repository.`,
@@ -5350,6 +9986,841 @@ async function createApp() {
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to generate PYQ exam' });
     }
+  });
+
+  // -------------------- QUESTION VAULT & PYQ HIERARCHY (FOLDERS & FILES) --------------------
+  app.get('/api/vault/folders', requireAdmin, (_req, res) => {
+    const folders = dbAll<any>(
+      `SELECT f.*,
+        (SELECT COUNT(*) FROM question_folders ch WHERE ch.parent_id = f.id) as sub_folder_count,
+        (
+          (SELECT COUNT(*) FROM question_files qf WHERE qf.folder_id = f.id) +
+          (SELECT COUNT(*) FROM question_files qf JOIN question_folders ch ON qf.folder_id = ch.id WHERE ch.parent_id = f.id)
+        ) as file_count,
+        (
+          (SELECT COUNT(*) FROM question_files qf WHERE qf.folder_id = f.id AND qf.is_published_to_students = 1) +
+          (SELECT COUNT(*) FROM question_files qf JOIN question_folders ch ON qf.folder_id = ch.id WHERE ch.parent_id = f.id AND qf.is_published_to_students = 1)
+        ) as published_count,
+        (
+          (SELECT COUNT(*) FROM question_file_items qfi JOIN question_files qf2 ON qfi.file_id = qf2.id WHERE qf2.folder_id = f.id) +
+          (SELECT COUNT(*) FROM question_file_items qfi JOIN question_files qf2 ON qfi.file_id = qf2.id JOIN question_folders ch ON qf2.folder_id = ch.id WHERE ch.parent_id = f.id)
+        ) as question_count
+       FROM question_folders f
+       ORDER BY COALESCE(f.parent_id, ''), f.sort_order ASC, LOWER(f.name) ASC`
+    );
+    res.json(folders);
+  });
+
+  app.get('/api/pyq-hub/tree', requireAdmin, (_req, res) => {
+    promoteDueScheduledExams();
+    const folders = dbAll<any>(
+      `SELECT f.*,
+        (SELECT COUNT(*) FROM question_folders ch WHERE ch.parent_id = f.id) as sub_folder_count,
+        (SELECT COUNT(*) FROM question_files qf WHERE qf.folder_id = f.id) as direct_file_count,
+        (SELECT COUNT(*) FROM question_files qf WHERE qf.folder_id = f.id AND qf.is_published_to_students = 1) as direct_published_count,
+        (SELECT COUNT(*) FROM question_file_items qfi JOIN question_files qf2 ON qfi.file_id = qf2.id WHERE qf2.folder_id = f.id) as direct_question_count
+       FROM question_folders f
+       ORDER BY f.sort_order ASC, LOWER(f.name) ASC`
+    );
+
+    const allFiles = dbAll<any>(
+      `SELECT qf.*, f.name as folder_name, f.parent_id as parent_folder_id,
+        pf.name as parent_folder_name, e.status as published_exam_status,
+        (SELECT COUNT(*) FROM question_file_items qfi WHERE qfi.file_id = qf.id) as question_count
+       FROM question_files qf
+       LEFT JOIN question_folders f ON qf.folder_id = f.id
+       LEFT JOIN question_folders pf ON f.parent_id = pf.id
+       LEFT JOIN exams e ON qf.published_exam_id = e.id
+       ORDER BY COALESCE(qf.pyq_year, '') DESC, COALESCE(qf.exam_date, '') DESC, qf.created_at DESC`
+    );
+
+    const filesByFolder = new Map<string, any[]>();
+    for (const f of allFiles) {
+      const fid = String(f.folder_id || '');
+      if (!filesByFolder.has(fid)) filesByFolder.set(fid, []);
+      filesByFolder.get(fid)!.push(f);
+    }
+
+    const categories = folders
+      .filter((f) => !f.parent_id)
+      .map((cat) => {
+        const directFiles = filesByFolder.get(cat.id) || [];
+        const subExams = folders
+          .filter((ch) => ch.parent_id === cat.id)
+          .map((sub) => {
+            const subFiles = filesByFolder.get(sub.id) || [];
+            const yearsMap = new Map<string, { year: string; file_count: number; live_count: number; question_count: number }>();
+            for (const sf of subFiles) {
+              const yr = String(sf.pyq_year || '').trim() || 'Other';
+              if (!yearsMap.has(yr)) {
+                yearsMap.set(yr, { year: yr, file_count: 0, live_count: 0, question_count: 0 });
+              }
+              const entry = yearsMap.get(yr)!;
+              entry.file_count += 1;
+              if (sf.is_published_to_students) entry.live_count += 1;
+              entry.question_count += Number(sf.question_count || 0);
+            }
+            const years = Array.from(yearsMap.values()).sort((a, b) => {
+              if (a.year === 'Other') return 1;
+              if (b.year === 'Other') return -1;
+              return b.year.localeCompare(a.year);
+            });
+            return {
+              ...sub,
+              file_count: subFiles.length,
+              published_count: subFiles.filter((sf) => Boolean(sf.is_published_to_students)).length,
+              question_count: subFiles.reduce((sum, sf) => sum + Number(sf.question_count || 0), 0),
+              years,
+            };
+          });
+
+        const totalSubFiles = subExams.reduce((sum, s) => sum + Number(s.file_count || 0), 0);
+        const totalSubLive = subExams.reduce((sum, s) => sum + Number(s.published_count || 0), 0);
+        const totalSubQs = subExams.reduce((sum, s) => sum + Number(s.question_count || 0), 0);
+
+        return {
+          ...cat,
+          sub_folder_count: subExams.length,
+          direct_file_count: directFiles.length,
+          file_count: directFiles.length + totalSubFiles,
+          published_count: directFiles.filter((df) => Boolean(df.is_published_to_students)).length + totalSubLive,
+          question_count: directFiles.reduce((sum, df) => sum + Number(df.question_count || 0), 0) + totalSubQs,
+          subExams,
+        };
+      });
+
+    res.json({
+      categories,
+      total_categories: categories.length,
+      total_sub_exams: folders.filter((f) => Boolean(f.parent_id)).length,
+      total_files: allFiles.length,
+      total_live_files: allFiles.filter((f) => Boolean(f.is_published_to_students)).length,
+      total_scheduled_files: allFiles.filter((f) => normalizeVaultPublishStatus(f.publish_status, f.is_published_to_students) === 'scheduled').length,
+      total_questions: allFiles.reduce((sum, f) => sum + Number(f.question_count || 0), 0),
+    });
+  });
+
+  app.post('/api/vault/folders', requireAdmin, (req, res) => {
+    const {
+      name,
+      description,
+      color,
+      parent_id,
+      folder_type,
+      default_duration,
+      default_pos_marks,
+      default_neg_marks,
+      default_total_q,
+    } = req.body || {};
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      res.status(400).json({ error: 'Folder name is required' });
+      return;
+    }
+    const parentId = parent_id ? String(parent_id).trim() : null;
+    if (parentId) {
+      const parentExists = dbGet<any>('SELECT id FROM question_folders WHERE id = ?', [parentId]);
+      if (!parentExists) {
+        res.status(404).json({ error: 'Parent exam category folder not found' });
+        return;
+      }
+    }
+    const existing = parentId
+      ? dbGet<any>('SELECT * FROM question_folders WHERE LOWER(name) = LOWER(?) AND parent_id = ?', [cleanName, parentId])
+      : dbGet<any>('SELECT * FROM question_folders WHERE LOWER(name) = LOWER(?) AND parent_id IS NULL', [cleanName]);
+    if (existing) {
+      res.status(409).json({ error: `Folder "${existing.name}" already exists` });
+      return;
+    }
+    const now = new Date().toISOString();
+    const baseSlug = slugifyVaultName(cleanName);
+    const conflict = dbGet<any>('SELECT id FROM question_folders WHERE slug = ?', [baseSlug]);
+    const finalSlug = conflict ? `${baseSlug}-${Date.now().toString().slice(-4)}` : baseSlug;
+    const id = `fld_${baseSlug.replace(/-/g, '_')}_${Date.now().toString().slice(-4)}`;
+    const resolvedType = folder_type === 'exam' || Boolean(parentId) ? 'exam' : 'category';
+
+    dbRun(
+      `INSERT INTO question_folders (
+        id, name, slug, parent_id, folder_type, description, color, sort_order,
+        default_duration, default_pos_marks, default_neg_marks, default_total_q, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 20, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        cleanName.slice(0, 120),
+        finalSlug,
+        parentId,
+        resolvedType,
+        description ? String(description) : '',
+        color || (resolvedType === 'exam' ? 'blue' : 'indigo'),
+        Number(default_duration) || 60,
+        Number(default_pos_marks) || 2,
+        Number(default_neg_marks ?? 0.5),
+        Number(default_total_q) || 100,
+        now,
+        now,
+      ]
+    );
+    persistDbImmediate();
+    res.status(201).json(dbGet('SELECT *, 0 as sub_folder_count, 0 as file_count, 0 as published_count, 0 as question_count FROM question_folders WHERE id = ?', [id]));
+  });
+
+  app.put('/api/vault/folders/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const existing = dbGet<any>('SELECT * FROM question_folders WHERE id = ?', [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Folder not found' });
+      return;
+    }
+    const cleanName = String(req.body?.name ?? existing.name).trim();
+    if (!cleanName) {
+      res.status(400).json({ error: 'Folder name cannot be empty' });
+      return;
+    }
+    const nextParentId = req.body?.parent_id !== undefined ? (req.body.parent_id ? String(req.body.parent_id) : null) : existing.parent_id;
+    const now = new Date().toISOString();
+    dbRun(
+      `UPDATE question_folders SET
+        name = ?, parent_id = ?, folder_type = ?, description = ?, color = ?,
+        default_duration = ?, default_pos_marks = ?, default_neg_marks = ?, default_total_q = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        cleanName.slice(0, 120),
+        nextParentId,
+        req.body?.folder_type ?? (nextParentId ? 'exam' : existing.folder_type || 'category'),
+        req.body?.description ?? existing.description ?? '',
+        req.body?.color ?? existing.color ?? 'indigo',
+        Number(req.body?.default_duration ?? existing.default_duration ?? 60),
+        Number(req.body?.default_pos_marks ?? existing.default_pos_marks ?? 2),
+        Number(req.body?.default_neg_marks ?? existing.default_neg_marks ?? 0.5),
+        Number(req.body?.default_total_q ?? existing.default_total_q ?? 100),
+        now,
+        id,
+      ]
+    );
+    const linkedFiles = dbAll<{ id: string; published_exam_id: string | null }>('SELECT id, published_exam_id FROM question_files WHERE folder_id = ?', [id]);
+    for (const lf of linkedFiles) {
+      if (lf.published_exam_id) syncPublishedExamForVaultFile(lf.id);
+    }
+    persistDbImmediate();
+    res.json(dbGet('SELECT * FROM question_folders WHERE id = ?', [id]));
+  });
+
+  app.delete('/api/vault/folders/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    if (id === 'fld_general') {
+      res.status(400).json({ error: 'The default General Uploads folder cannot be deleted.' });
+      return;
+    }
+    const existing = dbGet<any>('SELECT * FROM question_folders WHERE id = ?', [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Folder not found' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const fallback = findOrCreateQuestionFolder({ folderId: existing.parent_id || 'fld_general', folderName: 'General Uploads' });
+    const childFolderIds = dbAll<{ id: string }>('SELECT id FROM question_folders WHERE parent_id = ?', [id]).map((r) => r.id);
+    const childFileIds = dbAll<{ id: string }>('SELECT id FROM question_files WHERE folder_id = ?', [id]).map((r) => r.id);
+
+    dbRun('UPDATE question_folders SET parent_id = ?, updated_at = ? WHERE parent_id = ?', [fallback.id, now, id]);
+    dbRun('UPDATE question_files SET folder_id = ?, updated_at = ? WHERE folder_id = ?', [fallback.id, now, id]);
+    dbRun('DELETE FROM question_folders WHERE id = ?', [id]);
+
+    const syncedExams: any[] = [];
+    for (const fid of childFileIds) {
+      const ex = syncPublishedExamForVaultFile(fid);
+      if (ex) syncedExams.push(ex);
+    }
+    persistDbImmediate();
+
+    const movedFolders = childFolderIds
+      .map((cid) => dbGet<any>('SELECT * FROM question_folders WHERE id = ?', [cid]))
+      .filter(Boolean);
+    const movedFiles = childFileIds.map((fid) => getEnrichedVaultFile(fid)).filter(Boolean);
+
+    res.json({
+      success: true,
+      moved_to_folder: fallback,
+      moved_folders: movedFolders,
+      moved_files: movedFiles,
+      synced_exams: syncedExams,
+    });
+  });
+
+  app.get('/api/vault/files', requireAdmin, (req, res) => {
+    promoteDueScheduledExams();
+    const { folder_id, include_children, published, year, search } = req.query;
+    const clauses: string[] = [];
+    const params: any[] = [];
+
+    if (folder_id && folder_id !== 'all') {
+      if (include_children === 'true') {
+        clauses.push('(qf.folder_id = ? OR f.parent_id = ?)');
+        params.push(String(folder_id), String(folder_id));
+      } else {
+        clauses.push('qf.folder_id = ?');
+        params.push(String(folder_id));
+      }
+    }
+    if (published === 'published') {
+      clauses.push('qf.is_published_to_students = 1');
+    } else if (published === 'scheduled') {
+      clauses.push("(COALESCE(qf.publish_status, 'draft') = 'scheduled' OR e.status = 'scheduled')");
+    } else if (published === 'hidden') {
+      clauses.push("(qf.is_published_to_students = 0 AND COALESCE(qf.publish_status, 'draft') = 'draft')");
+    }
+    if (year && year !== 'all') {
+      clauses.push('qf.pyq_year = ?');
+      params.push(String(year));
+    }
+    if (search) {
+      const term = `%${String(search).toLowerCase()}%`;
+      clauses.push(
+        '(LOWER(qf.name) LIKE ? OR LOWER(COALESCE(qf.exam_name, \'\')) LIKE ? OR LOWER(COALESCE(qf.original_filename, \'\')) LIKE ? OR LOWER(COALESCE(f.name, \'\')) LIKE ? OR LOWER(COALESCE(pf.name, \'\')) LIKE ? OR LOWER(COALESCE(qf.exam_date, \'\')) LIKE ? OR LOWER(COALESCE(qf.shift, \'\')) LIKE ?)'
+      );
+      params.push(term, term, term, term, term, term, term);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = dbAll<any>(
+      `SELECT qf.*, f.name as folder_name, f.parent_id as parent_folder_id, pf.name as parent_folder_name,
+        e.status as published_exam_status,
+        (SELECT COUNT(*) FROM question_file_items qfi WHERE qfi.file_id = qf.id) as question_count
+       FROM question_files qf
+       LEFT JOIN question_folders f ON qf.folder_id = f.id
+       LEFT JOIN question_folders pf ON f.parent_id = pf.id
+       LEFT JOIN exams e ON qf.published_exam_id = e.id
+       ${where}
+       ORDER BY COALESCE(qf.pyq_year, '') DESC, COALESCE(qf.exam_date, '') DESC, qf.created_at DESC`,
+      params
+    );
+
+    const enriched = rows.map((row) => {
+      const subs = dbAll<{ name: string; count: number }>(
+        `SELECT COALESCE(s.name, 'General') as name, COUNT(*) as count
+         FROM question_file_items qfi
+         JOIN questions q ON qfi.question_id = q.id
+         LEFT JOIN subjects s ON q.subject_id = s.id
+         WHERE qfi.file_id = ?
+         GROUP BY s.id
+         ORDER BY count DESC`,
+        [row.id]
+      );
+      return { ...row, subject_summary: subs };
+    });
+
+    res.json(enriched);
+  });
+
+  app.post('/api/vault/files', requireAdmin, (req, res) => {
+    const {
+      folder_id,
+      folder_name,
+      name,
+      exam_name,
+      pyq_year,
+      exam_date,
+      shift,
+      tier,
+      description,
+      duration_minutes,
+      positive_marks,
+      negative_marks,
+      total_marks,
+      publish_status,
+      start_datetime,
+      end_datetime,
+      language_mode,
+      question_ids,
+    } = req.body || {};
+
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      res.status(400).json({ error: 'File name is required' });
+      return;
+    }
+
+    const qIds: string[] = Array.isArray(question_ids) ? question_ids : [];
+    const requestedStatus = normalizeVaultPublishStatus(publish_status, false);
+    if (requestedStatus === 'scheduled' && !start_datetime) {
+      res.status(400).json({ error: 'Schedule upload date & time is required when scheduling a paper.' });
+      return;
+    }
+
+    const effectiveStatus: 'draft' | 'scheduled' | 'live' = qIds.length > 0 ? requestedStatus : 'draft';
+    const explicitTotalMarks =
+      total_marks !== undefined && total_marks !== null && Number(total_marks) > 0
+        ? Number(total_marks)
+        : null;
+
+    const folder = findOrCreateQuestionFolder({
+      folderId: folder_id || null,
+      folderName: folder_name || null,
+      hintText: `${exam_name || ''} ${cleanName}`,
+    });
+
+    const now = new Date().toISOString();
+    const id = makeId('qfile');
+    dbRun(
+      `INSERT INTO question_files (
+        id, folder_id, name, original_filename, source_type, exam_name, pyq_year, exam_date, shift, tier,
+        description, is_published_to_students, duration_minutes, positive_marks, negative_marks,
+        total_marks, publish_status, start_datetime, end_datetime,
+        language_mode, created_at, updated_at
+      ) VALUES (?, ?, ?, NULL, 'official_pyq', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        folder.id,
+        cleanName.slice(0, 200),
+        exam_name || folder.name,
+        pyq_year || null,
+        exam_date || null,
+        shift || null,
+        tier || null,
+        description || '',
+        effectiveStatus === 'live' ? 1 : 0,
+        Number(duration_minutes ?? folder.default_duration ?? 60),
+        Number(positive_marks ?? folder.default_pos_marks ?? 2),
+        Number(negative_marks ?? folder.default_neg_marks ?? 0.5),
+        explicitTotalMarks,
+        effectiveStatus,
+        start_datetime || null,
+        end_datetime || null,
+        language_mode || 'bilingual',
+        now,
+        now,
+      ]
+    );
+
+    qIds.forEach((qid, idx) => {
+      dbRun(
+        'INSERT OR IGNORE INTO question_file_items (id, file_id, question_id, order_index, created_at) VALUES (?, ?, ?, ?, ?)',
+        [makeId('qfi'), id, qid, idx, now]
+      );
+    });
+
+    const syncedExam = effectiveStatus !== 'draft' ? syncPublishedExamForVaultFile(id) : null;
+    persistDbImmediate();
+    const created = getEnrichedVaultFile(id);
+    res.status(201).json({ file: created, folder, exam: syncedExam });
+  });
+
+  app.get('/api/vault/files/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const file = dbGet<any>(
+      `SELECT qf.*, f.name as folder_name, f.parent_id as parent_folder_id, pf.name as parent_folder_name,
+        e.status as published_exam_status
+       FROM question_files qf
+       LEFT JOIN question_folders f ON qf.folder_id = f.id
+       LEFT JOIN question_folders pf ON f.parent_id = pf.id
+       LEFT JOIN exams e ON qf.published_exam_id = e.id
+       WHERE qf.id = ?`,
+      [id]
+    );
+    if (!file) {
+      res.status(404).json({ error: 'Question file not found' });
+      return;
+    }
+
+    const questions = dbAll<any>(
+      `SELECT q.*, s.name as subject_name, t.name as topic_name, qfi.order_index
+       FROM question_file_items qfi
+       JOIN questions q ON qfi.question_id = q.id
+       LEFT JOIN subjects s ON q.subject_id = s.id
+       LEFT JOIN topics t ON q.topic_id = t.id
+       WHERE qfi.file_id = ?
+       ORDER BY qfi.order_index ASC, q.created_at ASC`,
+      [id]
+    );
+
+    res.json({
+      file: { ...file, question_count: questions.length, question_ids: questions.map((q) => q.id) },
+      questions,
+    });
+  });
+
+  app.put('/api/vault/files/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const existing = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Question file not found' });
+      return;
+    }
+
+    const b = req.body || {};
+    const folderId = b.folder_id ? String(b.folder_id) : existing.folder_id;
+    const now = new Date().toISOString();
+
+    const qCount = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM question_file_items WHERE file_id = ?', [id])?.c || 0;
+    const nextPublishStatus =
+      b.publish_status !== undefined
+        ? normalizeVaultPublishStatus(b.publish_status, existing.is_published_to_students)
+        : normalizeVaultPublishStatus(existing.publish_status, existing.is_published_to_students);
+
+    if ((nextPublishStatus === 'live' || nextPublishStatus === 'scheduled') && qCount === 0) {
+      res.status(400).json({ error: 'Add at least 1 question before scheduling or publishing this paper live.' });
+      return;
+    }
+
+    const nextStartDatetime = b.start_datetime !== undefined ? b.start_datetime || null : existing.start_datetime || null;
+    const nextEndDatetime = b.end_datetime !== undefined ? b.end_datetime || null : existing.end_datetime || null;
+    if (nextPublishStatus === 'scheduled' && !nextStartDatetime) {
+      res.status(400).json({ error: 'Please select a publish date & time for scheduled release.' });
+      return;
+    }
+
+    const nextTotalMarks =
+      b.total_marks !== undefined
+        ? (b.total_marks !== null && b.total_marks !== '' && Number(b.total_marks) > 0 ? Number(b.total_marks) : null)
+        : existing.total_marks ?? null;
+
+    dbRun(
+      `UPDATE question_files SET
+        folder_id = ?, name = ?, exam_name = ?, pyq_year = ?, exam_date = ?, shift = ?, tier = ?, description = ?,
+        duration_minutes = ?, positive_marks = ?, negative_marks = ?, total_marks = ?,
+        publish_status = ?, is_published_to_students = ?, start_datetime = ?, end_datetime = ?,
+        language_mode = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        folderId,
+        String(b.name ?? existing.name).trim().slice(0, 200) || existing.name,
+        b.exam_name !== undefined ? b.exam_name : existing.exam_name,
+        b.pyq_year !== undefined ? b.pyq_year : existing.pyq_year,
+        b.exam_date !== undefined ? b.exam_date : existing.exam_date,
+        b.shift !== undefined ? b.shift : existing.shift,
+        b.tier !== undefined ? b.tier : existing.tier,
+        b.description !== undefined ? b.description : existing.description,
+        Number(b.duration_minutes ?? existing.duration_minutes ?? 60),
+        Number(b.positive_marks ?? existing.positive_marks ?? 2),
+        Number(b.negative_marks ?? existing.negative_marks ?? 0.5),
+        nextTotalMarks,
+        nextPublishStatus,
+        nextPublishStatus === 'live' ? 1 : 0,
+        nextStartDatetime,
+        nextEndDatetime,
+        b.language_mode ?? existing.language_mode ?? 'bilingual',
+        now,
+        id,
+      ]
+    );
+
+    const syncedExam = syncPublishedExamForVaultFile(id);
+    persistDbImmediate();
+
+    const updated = getEnrichedVaultFile(id);
+    res.json({ file: updated, exam: syncedExam });
+  });
+
+  app.post('/api/vault/files/:id/toggle-publish', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const file = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [id]);
+    if (!file) {
+      res.status(404).json({ error: 'Question file not found' });
+      return;
+    }
+
+    const currentStatus = normalizeVaultPublishStatus(file.publish_status, file.is_published_to_students);
+    const targetStatus: 'draft' | 'scheduled' | 'live' = req.body?.publish_status
+      ? normalizeVaultPublishStatus(req.body.publish_status, false)
+      : req.body?.publish !== undefined
+      ? (Boolean(req.body.publish) ? 'live' : 'draft')
+      : currentStatus === 'live'
+      ? 'draft'
+      : 'live';
+
+    const publish = targetStatus === 'live';
+    const now = new Date().toISOString();
+    const items = dbAll<{ question_id: string; marks: number }>(
+      `SELECT qfi.question_id, q.marks
+       FROM question_file_items qfi
+       JOIN questions q ON qfi.question_id = q.id
+       WHERE qfi.file_id = ?
+       ORDER BY qfi.order_index ASC, qfi.created_at ASC`,
+      [id]
+    );
+
+    if ((targetStatus === 'live' || targetStatus === 'scheduled') && items.length === 0) {
+      res.status(400).json({ error: 'Cannot publish or schedule an empty paper. Add at least 1 question first.' });
+      return;
+    }
+
+    const nextStartDatetime =
+      req.body?.start_datetime !== undefined ? req.body.start_datetime || null : file.start_datetime || null;
+    const nextEndDatetime =
+      req.body?.end_datetime !== undefined ? req.body.end_datetime || null : file.end_datetime || null;
+
+    if (targetStatus === 'scheduled' && !nextStartDatetime) {
+      res.status(400).json({ error: 'Please choose a publish date and time to schedule this paper.' });
+      return;
+    }
+
+    const durationMinutes = Number(req.body?.duration_minutes ?? file.duration_minutes ?? 60);
+    const positiveMarks = Number(req.body?.positive_marks ?? file.positive_marks ?? 2);
+    const negativeMarks = Number(req.body?.negative_marks ?? file.negative_marks ?? 0.5);
+    const nextTotalMarks =
+      req.body?.total_marks !== undefined
+        ? (req.body.total_marks !== null && req.body.total_marks !== '' && Number(req.body.total_marks) > 0
+            ? Number(req.body.total_marks)
+            : null)
+        : file.total_marks ?? null;
+    const examTitle = String(req.body?.exam_name ?? file.name).trim() || file.name;
+
+    dbRun(
+      `UPDATE question_files SET
+        is_published_to_students = ?, publish_status = ?, start_datetime = ?, end_datetime = ?,
+        name = ?, duration_minutes = ?, positive_marks = ?, negative_marks = ?, total_marks = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        publish ? 1 : 0,
+        targetStatus,
+        nextStartDatetime,
+        nextEndDatetime,
+        examTitle,
+        durationMinutes,
+        positiveMarks,
+        negativeMarks,
+        nextTotalMarks,
+        now,
+        id,
+      ]
+    );
+
+    const syncedExam = syncPublishedExamForVaultFile(id);
+    persistDbImmediate();
+
+    const updatedFile = getEnrichedVaultFile(id);
+    const questionIds = getVaultFileQuestionIds(id);
+    const fileQuestions =
+      questionIds.length > 0
+        ? dbAll<any>(
+            `SELECT q.* FROM question_file_items qfi
+             JOIN questions q ON qfi.question_id = q.id
+             WHERE qfi.file_id = ?
+             ORDER BY qfi.order_index ASC, qfi.created_at ASC`,
+            [id]
+          )
+        : [];
+
+    const message =
+      targetStatus === 'live'
+        ? `"${examTitle}" is now LIVE in Student Portal.`
+        : targetStatus === 'scheduled'
+        ? `"${examTitle}" is scheduled for ${new Date(nextStartDatetime).toLocaleString('en-IN')}.`
+        : `"${examTitle}" is saved as Draft (hidden from students).`;
+
+    res.json({
+      published: publish,
+      publish_status: targetStatus,
+      file: updatedFile,
+      exam: syncedExam,
+      question_ids: questionIds,
+      questions: fileQuestions,
+      message,
+    });
+  });
+
+  app.post('/api/vault/files/:id/questions', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const file = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [id]);
+    if (!file) {
+      res.status(404).json({ error: 'Question file not found' });
+      return;
+    }
+    const qIds: string[] = Array.isArray(req.body?.question_ids) ? req.body.question_ids : [];
+    const maxOrd = dbGet<{ m: number }>('SELECT COALESCE(MAX(order_index), -1) as m FROM question_file_items WHERE file_id = ?', [id])?.m ?? -1;
+    let nextOrd = maxOrd + 1;
+    const now = new Date().toISOString();
+    let added = 0;
+
+    for (const qid of qIds) {
+      const exists = dbGet<{ id: string }>('SELECT id FROM question_file_items WHERE file_id = ? AND question_id = ?', [id, qid]);
+      if (!exists) {
+        dbRun('INSERT INTO question_file_items (id, file_id, question_id, order_index, created_at) VALUES (?, ?, ?, ?, ?)', [
+          makeId('qfi'),
+          id,
+          qid,
+          nextOrd++,
+          now,
+        ]);
+        added++;
+      }
+    }
+
+    dbRun('UPDATE question_files SET updated_at = ? WHERE id = ?', [now, id]);
+    const syncedExam = syncPublishedExamForVaultFile(id);
+    persistDbImmediate();
+    res.json({
+      added_count: added,
+      file: getEnrichedVaultFile(id),
+      exam: syncedExam,
+      question_ids: getVaultFileQuestionIds(id),
+    });
+  });
+
+  app.delete('/api/vault/files/:id/questions/:questionId', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const qId = String(req.params.questionId);
+    dbRun('DELETE FROM question_file_items WHERE file_id = ? AND question_id = ?', [id, qId]);
+    dbRun('UPDATE question_files SET updated_at = ? WHERE id = ?', [new Date().toISOString(), id]);
+    const syncedExam = syncPublishedExamForVaultFile(id);
+    persistDbImmediate();
+    res.json({
+      success: true,
+      file: getEnrichedVaultFile(id),
+      exam: syncedExam,
+      question_ids: getVaultFileQuestionIds(id),
+    });
+  });
+
+  app.post('/api/vault/files/:id/reorder', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const orderedIds: string[] = Array.isArray(req.body?.question_ids) ? req.body.question_ids : [];
+    orderedIds.forEach((qid, idx) => {
+      dbRun('UPDATE question_file_items SET order_index = ? WHERE file_id = ? AND question_id = ?', [idx, id, qid]);
+    });
+    dbRun('UPDATE question_files SET updated_at = ? WHERE id = ?', [new Date().toISOString(), id]);
+    const syncedExam = syncPublishedExamForVaultFile(id);
+    persistDbImmediate();
+    res.json({
+      success: true,
+      file: getEnrichedVaultFile(id),
+      exam: syncedExam,
+      question_ids: getVaultFileQuestionIds(id),
+    });
+  });
+
+  app.post('/api/vault/files/:id/transfer-questions', requireAdmin, (req, res) => {
+    const sourceFileId = String(req.params.id);
+    const { target_file_id, question_ids, mode } = req.body || {};
+    const targetId = String(target_file_id || '');
+    const qIds: string[] = Array.isArray(question_ids) ? question_ids : [];
+    if (!targetId || qIds.length === 0) {
+      res.status(400).json({ error: 'Target file and question_ids are required' });
+      return;
+    }
+    const targetFile = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [targetId]);
+    if (!targetFile) {
+      res.status(404).json({ error: 'Target question file not found' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const maxOrd = dbGet<{ m: number }>('SELECT COALESCE(MAX(order_index), -1) as m FROM question_file_items WHERE file_id = ?', [targetId])?.m ?? -1;
+    let nextOrd = maxOrd + 1;
+
+    for (const qid of qIds) {
+      const exists = dbGet<{ id: string }>('SELECT id FROM question_file_items WHERE file_id = ? AND question_id = ?', [targetId, qid]);
+      if (!exists) {
+        dbRun('INSERT INTO question_file_items (id, file_id, question_id, order_index, created_at) VALUES (?, ?, ?, ?, ?)', [
+          makeId('qfi'),
+          targetId,
+          qid,
+          nextOrd++,
+          now,
+        ]);
+      }
+      if (mode === 'move') {
+        dbRun('DELETE FROM question_file_items WHERE file_id = ? AND question_id = ?', [sourceFileId, qid]);
+      }
+    }
+
+    dbRun('UPDATE question_files SET updated_at = ? WHERE id IN (?, ?)', [now, sourceFileId, targetId]);
+    const sourceExam = syncPublishedExamForVaultFile(sourceFileId);
+    const targetExam = syncPublishedExamForVaultFile(targetId);
+    persistDbImmediate();
+    res.json({
+      success: true,
+      transferred_count: qIds.length,
+      mode: mode === 'move' ? 'move' : 'copy',
+      source_file: getEnrichedVaultFile(sourceFileId),
+      target_file: getEnrichedVaultFile(targetId),
+      source_exam: sourceExam,
+      target_exam: targetExam,
+      source_question_ids: getVaultFileQuestionIds(sourceFileId),
+      target_question_ids: getVaultFileQuestionIds(targetId),
+    });
+  });
+
+  app.post('/api/vault/files/:id/duplicate', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const orig = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [id]);
+    if (!orig) {
+      res.status(404).json({ error: 'Question file not found' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const newId = makeId('qfile');
+    const newName = String(req.body?.name || `${orig.name} (Copy)`).trim().slice(0, 200);
+    const targetFolderId = req.body?.folder_id ? String(req.body.folder_id) : orig.folder_id;
+
+    dbRun(
+      `INSERT INTO question_files (
+        id, folder_id, name, original_filename, source_type, exam_name, pyq_year, exam_date, shift, tier,
+        description, is_published_to_students, duration_minutes, positive_marks, negative_marks,
+        total_marks, publish_status, language_mode, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'draft', ?, ?, ?)`,
+      [
+        newId, targetFolderId, newName, orig.original_filename, orig.source_type,
+        orig.exam_name, orig.pyq_year, orig.exam_date || null, orig.shift, orig.tier || null, orig.description,
+        orig.duration_minutes, orig.positive_marks, orig.negative_marks, orig.total_marks ?? null,
+        orig.language_mode, now, now,
+      ]
+    );
+
+    const items = dbAll<{ question_id: string; order_index: number }>(
+      'SELECT question_id, order_index FROM question_file_items WHERE file_id = ? ORDER BY order_index ASC',
+      [id]
+    );
+    items.forEach((it) => {
+      dbRun('INSERT INTO question_file_items (id, file_id, question_id, order_index, created_at) VALUES (?, ?, ?, ?, ?)', [
+        makeId('qfi'),
+        newId,
+        it.question_id,
+        it.order_index,
+        now,
+      ]);
+    });
+
+    persistDbImmediate();
+    const created = getEnrichedVaultFile(newId);
+    res.status(201).json(created);
+  });
+
+  app.delete('/api/vault/files/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id);
+    const file = dbGet<any>('SELECT * FROM question_files WHERE id = ?', [id]);
+    if (!file) {
+      res.status(404).json({ error: 'Question file not found' });
+      return;
+    }
+    const deleteQuestions = String(req.query.delete_questions || '') === 'true';
+
+    let draftExam: any = null;
+    if (file.published_exam_id) {
+      dbRun("UPDATE exams SET status = 'draft' WHERE id = ?", [file.published_exam_id]);
+      draftExam = dbGet<any>('SELECT * FROM exams WHERE id = ?', [file.published_exam_id]);
+    }
+
+    const deletedQuestionIds: string[] = [];
+    if (deleteQuestions) {
+      const qRows = dbAll<{ question_id: string }>('SELECT question_id FROM question_file_items WHERE file_id = ?', [id]);
+      for (const r of qRows) {
+        const otherRef = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM question_file_items WHERE question_id = ? AND file_id != ?', [r.question_id, id])?.c || 0;
+        const examRef = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM exam_questions WHERE question_id = ?', [r.question_id])?.c || 0;
+        if (otherRef === 0 && examRef === 0) {
+          dbRun('DELETE FROM questions WHERE id = ?', [r.question_id]);
+          deletedQuestionIds.push(r.question_id);
+        }
+      }
+    }
+
+    dbRun('DELETE FROM question_file_items WHERE file_id = ?', [id]);
+    dbRun('DELETE FROM question_files WHERE id = ?', [id]);
+    persistDbImmediate();
+    res.json({
+      success: true,
+      draft_exam: draftExam,
+      deleted_question_ids: deletedQuestionIds,
+    });
   });
 
   app.get('/api/master-hub', requireAdmin, (_req, res) => {
@@ -5609,13 +11080,87 @@ async function createApp() {
     res.send(JSON.stringify(questions, null, 2));
   });
 
+  // Phase 1 & Phase 2 AI PYQ Intelligence (Drive PDF Archive + Resumable Extraction Queue)
+  const pyqQueueManager = createPyqQueueManager({
+    dbAll,
+    dbGet,
+    dbRun,
+    persistDbImmediate,
+    makeId,
+    dataDir: DATA_DIR,
+    getGeminiClient,
+  });
+
+  app.use(
+    '/api/ai-pyq',
+    createPhase1Router({
+      dbAll,
+      dbGet,
+      dbRun,
+      getSetting,
+      persistDbImmediate,
+      makeId,
+      requireAdmin,
+      firebaseCfg,
+      geminiConfigured: () => Boolean(getGeminiClient()),
+    })
+  );
+
+  app.use(
+    '/api/ai-pyq',
+    createPhase2Router({
+      dbAll,
+      dbGet,
+      dbRun,
+      persistDbImmediate,
+      makeId,
+      requireAdmin,
+      queueManager: pyqQueueManager,
+    })
+  );
+
+  // Advanced Visual PDF Intelligence & Bilingual PYQ Extraction Studio
+  const visualPdfWorker = createVisualPdfWorker({
+    dbAll,
+    dbGet,
+    dbRun,
+    persistDbImmediate,
+    makeId,
+    dataDir: DATA_DIR,
+    getGeminiClient,
+    getGeminiClients,
+  });
+
+  app.use(
+    '/api/visual-pdf',
+    createVisualPdfRouter({
+      dbAll,
+      dbGet,
+      dbRun,
+      persistDbImmediate,
+      makeId,
+      requireAdmin,
+      verifyToken,
+      dataDir: DATA_DIR,
+      uploadsDir: UPLOADS_DIR,
+      getGeminiClient,
+      getGeminiClients,
+      findOrCreateSubject,
+      findOrCreateTopic,
+      getNextQuestionCode,
+      autoOrganizeIntoVault,
+      worker: visualPdfWorker,
+    })
+  );
+
   // -------------------- VITE MIDDLEWARE / PRODUCTION STATIC --------------------
+  let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
+    viteServer = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use(viteServer.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
@@ -5626,15 +11171,48 @@ async function createApp() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Pariksha CBT server listening on http://0.0.0.0:${PORT}`);
+    const resumeSummary = pyqQueueManager.resumeOnStartup();
+    if (resumeSummary.resumedJobs > 0 || resumeSummary.pausedJobs > 0) {
+      console.log(
+        `[AI PYQ Queue] Startup recovery: ${resumeSummary.resumedJobs} resumed, ${resumeSummary.pausedJobs} paused awaiting PDF.`
+      );
+    }
+    const visualResume = visualPdfWorker.resumeOnStartup();
+    if (visualResume.resumedJobs > 0) {
+      console.log(`[Visual PDF Worker] Startup recovery: ${visualResume.resumedJobs} job(s) resumed.`);
+    }
+    void autoBootstrapExamsFromFirestore(true);
   });
 
-  const handleShutdown = () => {
-    persistDbImmediate();
+  server.on('error', (err) => {
+    console.error('Server error:', err);
+    process.exit(1);
+  });
+
+  const handleShutdown = async () => {
+    try {
+      persistDbImmediate();
+    } catch {
+      // ignore flush errors during shutdown
+    }
+    if (viteServer) {
+      await viteServer.close().catch(() => {});
+    }
+    server.closeAllConnections?.();
     server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
   };
-  process.once('SIGINT', handleShutdown);
-  process.once('SIGTERM', handleShutdown);
+  process.once('SIGINT', () => void handleShutdown());
+  process.once('SIGTERM', () => void handleShutdown());
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Promise Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
 
 createApp().catch((err) => {
   console.error('Fatal startup error:', err);

@@ -41,6 +41,13 @@ export const SubjectsTopics: React.FC = () => {
 
   useEffect(() => {
     loadAll();
+    const handleCloudHydrated = () => {
+      void loadAll();
+    };
+    window.addEventListener('pariksha:cloud-hydrated', handleCloudHydrated);
+    return () => {
+      window.removeEventListener('pariksha:cloud-hydrated', handleCloudHydrated);
+    };
   }, []);
 
   const loadAll = async () => {
@@ -167,19 +174,24 @@ export const SubjectsTopics: React.FC = () => {
     <div className="p-3.5 sm:p-6 lg:p-8 space-y-5 sm:space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-black text-slate-900 tracking-tight">Subjects & Topics</h1>
+          <div className="text-[11px] font-mono font-bold uppercase tracking-wider text-blue-700">
+            Curriculum & Taxonomy
+          </div>
+          <h1 className="text-2xl sm:text-[28px] font-display font-extrabold text-slate-900 tracking-tight mt-0.5">
+            Subjects & Topics
+          </h1>
           <p className="text-xs text-slate-500 mt-0.5">
             Organize questions into structured examination disciplines and sub-topics.
           </p>
         </div>
 
-        <div className="flex items-center space-x-2">
+        <div className="flex items-center space-x-2 w-full sm:w-auto">
           <button
             type="button"
             onClick={handleOpenAddSub}
-            className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-1.5 transition cursor-pointer"
+            className="w-full sm:w-auto justify-center min-h-[44px] px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-4 h-4 shrink-0" />
             <span>Add Subject</span>
           </button>
         </div>
@@ -220,7 +232,7 @@ export const SubjectsTopics: React.FC = () => {
             </h3>
           </div>
 
-          <div className="divide-y divide-slate-100 max-h-[550px] overflow-y-auto">
+          <div className="divide-y divide-slate-100 max-h-[260px] lg:max-h-[550px] overflow-y-auto">
             {loading ? (
               <div className="p-8 text-center text-xs text-slate-400">Loading subjects...</div>
             ) : subjects.length === 0 ? (
@@ -233,13 +245,13 @@ export const SubjectsTopics: React.FC = () => {
                     key={sub.id}
                     onClick={() => setSelectedSubjectId(sub.id)}
                     className={`p-3.5 sm:p-4 cursor-pointer transition flex items-center justify-between gap-2 ${
-                      isSelected ? 'bg-indigo-50/80 border-l-4 border-indigo-600' : 'hover:bg-slate-50'
+                      isSelected ? 'bg-indigo-50 text-indigo-950 ring-1 ring-inset ring-indigo-200' : 'hover:bg-slate-50'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="font-bold text-xs text-slate-900 truncate">{sub.name}</div>
-                      <div className="text-[11px] text-slate-400 space-x-2 mt-0.5">
-                        {sub.code && <span className="font-mono">{sub.code} •</span>}
+                      <div className="text-[11px] text-slate-500 space-x-1.5 mt-0.5 tabular-nums">
+                        {sub.code && <span className="font-mono font-semibold text-slate-700">{sub.code} ·</span>}
                         <span>{sub.question_count || 0} Questions</span>
                       </div>
                     </div>
@@ -256,7 +268,7 @@ export const SubjectsTopics: React.FC = () => {
                           setIsEditingSub(true);
                           setShowSubModal(true);
                         }}
-                        className="p-1 text-slate-400 hover:text-blue-600 rounded cursor-pointer"
+                        className="p-2 min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center text-slate-400 hover:text-blue-600 rounded-lg hover:bg-blue-50 cursor-pointer"
                         title="Edit Subject"
                       >
                         <Edit2 className="w-3.5 h-3.5" />
@@ -267,7 +279,7 @@ export const SubjectsTopics: React.FC = () => {
                           e.stopPropagation();
                           handleDeleteSub(sub.id, sub.name);
                         }}
-                        className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                        className="p-2 min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 cursor-pointer"
                         title="Delete Subject"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -296,9 +308,9 @@ export const SubjectsTopics: React.FC = () => {
               <button
                 type="button"
                 onClick={handleOpenAddTopic}
-                className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg shadow-2xs flex items-center space-x-1.5 transition cursor-pointer"
+                className="min-h-[44px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-2xs flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
               >
-                <Plus className="w-3.5 h-3.5" />
+                <Plus className="w-3.5 h-3.5 shrink-0" />
                 <span>Add Topic</span>
               </button>
             )}
@@ -317,13 +329,13 @@ export const SubjectsTopics: React.FC = () => {
                     className="p-3.5 rounded-xl border border-slate-200 hover:border-slate-300 bg-slate-50/50 flex flex-col justify-between"
                   >
                     <div>
-                      <div className="flex items-start justify-between">
-                        <h4 className="font-bold text-xs text-slate-900">{t.name}</h4>
-                        <div className="flex items-center space-x-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <h4 className="font-bold text-xs text-slate-900 pt-1">{t.name}</h4>
+                        <div className="flex items-center space-x-1 shrink-0">
                           <button
                             type="button"
                             onClick={() => handleOpenEditTopic(t)}
-                            className="p-1 text-slate-400 hover:text-blue-600 rounded cursor-pointer"
+                            className="p-2 min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center text-slate-400 hover:text-blue-600 rounded-lg hover:bg-blue-50 cursor-pointer"
                             title="Edit Topic"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
@@ -331,7 +343,7 @@ export const SubjectsTopics: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => handleDeleteTopic(t)}
-                            className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                            className="p-2 min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 cursor-pointer"
                             title="Delete Topic"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -356,7 +368,7 @@ export const SubjectsTopics: React.FC = () => {
 
       {showSubModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full border border-slate-200 shadow-2xl p-4 sm:p-6">
+          <div className="bg-white rounded-2xl max-w-sm w-full max-h-[92dvh] overflow-y-auto border border-slate-200 shadow-2xl p-4 sm:p-6">
             <div className="flex items-center justify-between pb-3 mb-4 border-b border-slate-100">
               <h3 className="font-bold text-base text-slate-900">
                 {isEditingSub ? 'Edit Subject' : 'Add New Subject'}
@@ -364,7 +376,7 @@ export const SubjectsTopics: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setShowSubModal(false)}
-                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer rounded-lg"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -379,7 +391,7 @@ export const SubjectsTopics: React.FC = () => {
                   value={subName}
                   onChange={(e) => setSubName(e.target.value)}
                   placeholder="e.g. General Science"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
                 />
               </div>
 
@@ -391,7 +403,7 @@ export const SubjectsTopics: React.FC = () => {
                   value={subCode}
                   onChange={(e) => setSubCode(e.target.value)}
                   placeholder="e.g. SCI-01"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs font-mono"
                 />
               </div>
 
@@ -402,7 +414,7 @@ export const SubjectsTopics: React.FC = () => {
                   value={subDesc}
                   onChange={(e) => setSubDesc(e.target.value)}
                   placeholder="Description of the subject curriculum..."
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
                 />
               </div>
 
@@ -410,13 +422,13 @@ export const SubjectsTopics: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowSubModal(false)}
-                  className="min-h-[38px] px-3 py-1.5 border border-slate-300 text-xs font-bold rounded-lg text-slate-700 cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 border border-slate-300 text-xs font-bold rounded-xl text-slate-700 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="min-h-[38px] px-4 py-1.5 bg-indigo-600 text-white text-xs font-bold rounded-lg cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 bg-indigo-600 text-white text-xs font-bold rounded-xl cursor-pointer"
                 >
                   Save Subject
                 </button>
@@ -428,7 +440,7 @@ export const SubjectsTopics: React.FC = () => {
 
       {showTopicModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full border border-slate-200 shadow-2xl p-4 sm:p-6">
+          <div className="bg-white rounded-2xl max-w-sm w-full max-h-[92dvh] overflow-y-auto border border-slate-200 shadow-2xl p-4 sm:p-6">
             <div className="flex items-center justify-between pb-3 mb-4 border-b border-slate-100">
               <h3 className="font-bold text-base text-slate-900">
                 {isEditingTopic ? 'Edit Topic' : 'Add Topic to Subject'}
@@ -436,7 +448,7 @@ export const SubjectsTopics: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setShowTopicModal(false)}
-                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer rounded-lg"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -451,7 +463,7 @@ export const SubjectsTopics: React.FC = () => {
                   value={topicName}
                   onChange={(e) => setTopicName(e.target.value)}
                   placeholder="e.g. Modern Indian History"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
                 />
               </div>
 
@@ -462,7 +474,7 @@ export const SubjectsTopics: React.FC = () => {
                   value={topicDesc}
                   onChange={(e) => setTopicDesc(e.target.value)}
                   placeholder="Key concepts or syllabus scope..."
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
                 />
               </div>
 
@@ -470,13 +482,13 @@ export const SubjectsTopics: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowTopicModal(false)}
-                  className="min-h-[38px] px-3 py-1.5 border border-slate-300 text-xs font-bold rounded-lg text-slate-700 cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 border border-slate-300 text-xs font-bold rounded-xl text-slate-700 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="min-h-[38px] px-4 py-1.5 bg-indigo-600 text-white text-xs font-bold rounded-lg cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 bg-indigo-600 text-white text-xs font-bold rounded-xl cursor-pointer"
                 >
                   Save Topic
                 </button>

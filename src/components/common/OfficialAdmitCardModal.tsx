@@ -85,7 +85,7 @@ export const OfficialAdmitCardModal: React.FC<OfficialAdmitCardModalProps> = ({ 
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
-      <div className="bg-white rounded-3xl max-w-4xl w-full my-auto overflow-hidden shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 flex flex-col max-h-[96vh]">
+      <div className="bg-white rounded-3xl max-w-4xl w-full my-auto overflow-hidden shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 flex flex-col max-h-[94dvh] pb-safe">
         {/* Modal Top Control Bar (Hidden when printing) */}
         <div className="bg-slate-900 text-white px-3 sm:px-6 py-2.5 sm:py-3.5 flex items-center justify-between print:hidden shrink-0">
           <div className="flex items-center space-x-2 sm:space-x-2.5 truncate mr-2">
@@ -102,7 +102,7 @@ export const OfficialAdmitCardModal: React.FC<OfficialAdmitCardModalProps> = ({ 
             <button
               type="button"
               onClick={handlePrint}
-              className="px-3 sm:px-4 py-1.5 sm:py-2 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center space-x-1.5 cursor-pointer"
+              className="min-h-[44px] px-3.5 sm:px-4 py-2 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-sm transition flex items-center space-x-1.5 cursor-pointer whitespace-nowrap"
             >
               <Printer className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               <span>Print <span className="hidden sm:inline">Admit Card</span></span>
@@ -110,8 +110,9 @@ export const OfficialAdmitCardModal: React.FC<OfficialAdmitCardModalProps> = ({ 
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 sm:p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition cursor-pointer"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition cursor-pointer"
               title="Close"
+              aria-label="Close admit card"
             >
               <X className="w-5 h-5" />
             </button>
@@ -183,7 +184,7 @@ export const OfficialAdmitCardModal: React.FC<OfficialAdmitCardModalProps> = ({ 
                 <span>1. Examination Session & Schedule Details</span>
                 <span className="text-blue-800">{duration} Mins • Computer Based Test</span>
               </div>
-              <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-4 divide-y xs:divide-y-0 sm:divide-x divide-slate-900">
+              <div className="grid grid-cols-1 sm:grid-cols-4 print:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x print:divide-y-0 print:divide-x divide-slate-900">
                 <div className="p-2.5">
                   <span className="text-[10px] uppercase font-bold text-slate-500 block">Examination Name</span>
                   <strong className="text-xs text-slate-900 block leading-tight mt-0.5">{examTitle}</strong>
@@ -208,8 +209,8 @@ export const OfficialAdmitCardModal: React.FC<OfficialAdmitCardModalProps> = ({ 
                 2. Candidate Identification & Verification Profile
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-slate-900">
-                <div className="md:col-span-3 p-3.5 space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-4 print:grid-cols-4 divide-y md:divide-y-0 md:divide-x print:divide-y-0 print:divide-x divide-slate-900">
+                <div className="md:col-span-3 print:col-span-3 p-3.5 space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <span className="text-[10px] uppercase font-bold text-slate-500 block">Candidate Full Name</span>
@@ -336,7 +337,7 @@ export const OfficialAdmitCardModal: React.FC<OfficialAdmitCardModalProps> = ({ 
               </div>
             </div>
 
-            <div className="grid grid-cols-1 xs:grid-cols-2 gap-4 sm:gap-8 my-6 text-center text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 print:grid-cols-2 gap-4 sm:gap-8 my-6 text-center text-xs">
               <div className="pt-8 border-t-2 border-dashed border-slate-400">
                 <span className="text-[11px] font-black uppercase text-slate-800 block">
                   Candidate's Signature

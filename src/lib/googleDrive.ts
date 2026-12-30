@@ -1,4 +1,9 @@
-import { getGoogleAccessToken, clearGoogleAccessToken, hasGoogleDriveToken } from './googleAuth';
+import {
+  getGoogleAccessToken,
+  clearGoogleAccessToken,
+  hasGoogleDriveToken,
+  connectGoogleDrive,
+} from './googleAuth';
 import { getAuthToken } from '../api/client';
 
 export interface DriveUploadResult {
@@ -7,7 +12,13 @@ export interface DriveUploadResult {
   directUrl: string;
   webViewLink: string;
   provider: 'google_drive' | 'local_server';
+  folderName?: string;
+  folderPath?: string;
+  folderId?: string | null;
 }
+
+export const DRIVE_EXAM_IMAGES_ROOT = 'Pariksha CBT Exam Images';
+export const DRIVE_SOURCE_PDF_FOLDER_NAME = 'Pariksha CBT Source PDFs';
 
 const ALLOWED_RASTER_IMAGE_TYPES = new Set([
   'image/png',
@@ -17,6 +28,37 @@ const ALLOWED_RASTER_IMAGE_TYPES = new Set([
   'image/gif',
   'image/svg+xml',
 ]);
+
+export function sanitizeDriveFolderSegment(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[/\\:*?"<>|]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/^\.+|\.+$/g, '')
+    .trim()
+    .slice(0, 80);
+}
+
+export function resolveExamSubjectFolderSegments(examName?: string | null, subjectName?: string | null): string[] {
+  const segments: string[] = [DRIVE_EXAM_IMAGES_ROOT];
+  const cleanExam = sanitizeDriveFolderSegment(examName);
+  const cleanSubject = sanitizeDriveFolderSegment(subjectName);
+
+  if (cleanExam && cleanExam.toLowerCase() !== DRIVE_EXAM_IMAGES_ROOT.toLowerCase()) {
+    segments.push(cleanExam);
+  }
+  if (cleanSubject && cleanSubject.toLowerCase() !== DRIVE_EXAM_IMAGES_ROOT.toLowerCase()) {
+    if (!cleanExam || cleanSubject.toLowerCase() !== cleanExam.toLowerCase()) {
+      segments.push(cleanSubject);
+    }
+  }
+  return segments;
+}
+
+export function formatDriveFolderPath(examName?: string | null, subjectName?: string | null): string {
+  return resolveExamSubjectFolderSegments(examName, subjectName).join(' / ');
+}
 
 async function rasterizeSvgDataUrlToPngFile(dataUrl: string, filenameBase = 'diagram'): Promise<File> {
   return new Promise((resolve, reject) => {
@@ -52,7 +94,7 @@ async function rasterizeSvgDataUrlToPngFile(dataUrl: string, filenameBase = 'dia
   });
 }
 
-async function dataUrlToUploadableFile(dataUrl: string, filenameBase = 'diagram'): Promise<File> {
+export async function dataUrlToUploadableFile(dataUrl: string, filenameBase = 'diagram'): Promise<File> {
   const match = dataUrl.match(/^data:([^;,]+)(;base64)?,(.*)$/is);
   if (!match) {
     throw new Error('Invalid data URL image');
@@ -94,9 +136,24 @@ export function fileToBase64(file: File): Promise<string> {
 
 const folderIdCache = new Map<string, string>();
 const folderPromiseCache = new Map<string, Promise<string | null>>();
+let lastFolderCacheToken: string | null = null;
 
-async function getOrCreateDriveFolder(folderName: string, token: string): Promise<string | null> {
-  const cacheKey = `${token.slice(-16)}:${folderName}`;
+function escapeDriveQueryValue(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+async function getOrCreateDriveFolder(
+  folderName: string,
+  token: string,
+  parentId?: string | null
+): Promise<string | null> {
+  if (lastFolderCacheToken !== token) {
+    folderIdCache.clear();
+    folderPromiseCache.clear();
+    lastFolderCacheToken = token;
+  }
+  const cleanName = sanitizeDriveFolderSegment(folderName) || DRIVE_EXAM_IMAGES_ROOT;
+  const cacheKey = `${parentId || 'root'}:${cleanName.toLowerCase()}`;
   const cached = folderIdCache.get(cacheKey);
   if (cached) return cached;
 
@@ -105,11 +162,13 @@ async function getOrCreateDriveFolder(folderName: string, token: string): Promis
 
   const promise = (async (): Promise<string | null> => {
     try {
+      const escapedName = escapeDriveQueryValue(cleanName);
+      const parentClause = parentId ? `'${escapeDriveQueryValue(parentId)}' in parents and ` : '';
       const query = encodeURIComponent(
-        `name = '${folderName.replace(/'/g, "\\'")}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+        `${parentClause}name = '${escapedName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
       );
       const searchRes = await fetch(
-        `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name)`,
+        `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name,parents)&orderBy=createdTime`,
         {
           headers: { Authorization: `Bearer ${token}` },
         }
@@ -129,16 +188,21 @@ async function getOrCreateDriveFolder(folderName: string, token: string): Promis
         }
       }
 
+      const body: Record<string, any> = {
+        name: cleanName,
+        mimeType: 'application/vnd.google-apps.folder',
+      };
+      if (parentId) {
+        body.parents = [parentId];
+      }
+
       const createRes = await fetch('https://www.googleapis.com/drive/v3/files', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          name: folderName,
-          mimeType: 'application/vnd.google-apps.folder',
-        }),
+        body: JSON.stringify(body),
       });
       if (createRes.status === 401) {
         clearGoogleAccessToken();
@@ -161,10 +225,40 @@ async function getOrCreateDriveFolder(folderName: string, token: string): Promis
   return promise;
 }
 
+async function ensureDriveFolderPath(
+  folderOrSegments: string | string[],
+  token: string
+): Promise<{ folderId: string | null; folderName: string; folderPath: string }> {
+  const rawSegments = Array.isArray(folderOrSegments) ? folderOrSegments : [folderOrSegments];
+  const segments = rawSegments.map((s) => sanitizeDriveFolderSegment(s)).filter(Boolean);
+  if (segments.length === 0) {
+    segments.push(DRIVE_EXAM_IMAGES_ROOT);
+  }
+
+  let currentParentId: string | null = null;
+  for (const seg of segments) {
+    const nextId = await getOrCreateDriveFolder(seg, token, currentParentId);
+    if (!nextId) {
+      return {
+        folderId: currentParentId,
+        folderName: segments[segments.length - 1],
+        folderPath: segments.join(' / '),
+      };
+    }
+    currentParentId = nextId;
+  }
+
+  return {
+    folderId: currentParentId,
+    folderName: segments[segments.length - 1],
+    folderPath: segments.join(' / '),
+  };
+}
+
 export async function uploadFileToDrive(
   file: File,
-  folderName: string = 'Pariksha CBT Exam Images',
-  options: { strictDrive?: boolean } = {}
+  folderOrSegments: string | string[] = DRIVE_EXAM_IMAGES_ROOT,
+  options: { strictDrive?: boolean; autoConnect?: boolean } = {}
 ): Promise<DriveUploadResult> {
   const strictDrive = options.strictDrive === true;
   let uploadFile = file;
@@ -189,7 +283,10 @@ export async function uploadFileToDrive(
     }
   }
 
-  const googleToken = await getGoogleAccessToken();
+  let googleToken = await getGoogleAccessToken();
+  if (!googleToken && options.autoConnect) {
+    googleToken = await connectGoogleDrive();
+  }
 
   if (!googleToken && strictDrive) {
     const err: any = new Error(
@@ -201,13 +298,20 @@ export async function uploadFileToDrive(
 
   if (googleToken) {
     try {
-      const folderId = await getOrCreateDriveFolder(folderName, googleToken);
+      const resolvedFolder = await ensureDriveFolderPath(folderOrSegments, googleToken);
+      if (strictDrive && !resolvedFolder.folderId) {
+        throw new Error(
+          `Could not locate or create Google Drive folder "${resolvedFolder.folderPath}". Please reconnect Google Drive and try again.`
+        );
+      }
       const metadata: Record<string, any> = {
         name: `${Date.now()}_${uploadFile.name}`,
-        mimeType: uploadFile.type || 'application/octet-stream',
+        mimeType:
+          uploadFile.type ||
+          (uploadFile.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
       };
-      if (folderId) {
-        metadata.parents = [folderId];
+      if (resolvedFolder.folderId) {
+        metadata.parents = [resolvedFolder.folderId];
       }
 
       const form = new FormData();
@@ -215,7 +319,7 @@ export async function uploadFileToDrive(
       form.append('file', uploadFile);
 
       const uploadRes = await fetch(
-        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink,webContentLink',
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,parents,webViewLink,webContentLink',
         {
           method: 'POST',
           headers: { Authorization: `Bearer ${googleToken}` },
@@ -240,25 +344,40 @@ export async function uploadFileToDrive(
         const uploaded = await uploadRes.json();
         const fileId = uploaded.id;
 
-        await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${googleToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ role: 'reader', type: 'anyone' }),
-        }).catch(() => {});
+        let permOk = false;
+        for (let attempt = 0; attempt < 2 && !permOk; attempt++) {
+          try {
+            const permRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${googleToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ role: 'reader', type: 'anyone' }),
+            });
+            permOk = permRes.ok;
+          } catch {
+            // retry once
+          }
+          if (!permOk && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 300));
+          }
+        }
 
+        const webViewLink = uploaded.webViewLink || `https://drive.google.com/file/d/${fileId}/view`;
         const directUrl = isImage
-          ? `https://lh3.googleusercontent.com/d/${fileId}=s1600`
-          : uploaded.webViewLink || `https://drive.google.com/file/d/${fileId}/view`;
+          ? `https://drive.google.com/thumbnail?id=${fileId}&sz=w1600`
+          : uploaded.webContentLink || webViewLink;
 
         return {
           success: true,
           fileId,
           directUrl,
-          webViewLink: uploaded.webViewLink || `https://drive.google.com/file/d/${fileId}/view`,
+          webViewLink,
           provider: 'google_drive',
+          folderName: resolvedFolder.folderName,
+          folderPath: resolvedFolder.folderPath,
+          folderId: resolvedFolder.folderId,
         };
       }
     } catch (err: any) {
@@ -294,8 +413,266 @@ export async function uploadFileToDrive(
   };
 }
 
-export async function uploadImageToDrive(file: File): Promise<DriveUploadResult> {
-  return uploadFileToDrive(file, 'Pariksha CBT Exam Images', { strictDrive: true });
+export interface DriveSubjectFolderInfo {
+  id: string;
+  name: string;
+  webViewLink: string;
+  imageCount: number;
+}
+
+export interface DriveExamFolderInfo {
+  id: string;
+  name: string;
+  webViewLink: string;
+  subjects: DriveSubjectFolderInfo[];
+  directImageCount: number;
+}
+
+export interface DriveStructureSummary {
+  rootFolderId: string | null;
+  rootWebViewLink: string | null;
+  examFolders: DriveExamFolderInfo[];
+  totalFolders: number;
+  totalImages: number;
+}
+
+export interface DriveConnectionTestResult {
+  connected: boolean;
+  latencyMs: number;
+  email: string | null;
+  displayName?: string | null;
+  rootFolderId?: string | null;
+  rootWebViewLink?: string | null;
+  error?: string;
+}
+
+export async function testGoogleDriveConnection(): Promise<DriveConnectionTestResult> {
+  const token = await getGoogleAccessToken();
+  if (!token) {
+    return {
+      connected: false,
+      latencyMs: 0,
+      email: null,
+      error: 'No active Google Drive Gmail session. Click "Connect Gmail" to authorize.',
+    };
+  }
+
+  const startedAt = Date.now();
+  const rootQuery = encodeURIComponent(
+    `name = '${escapeDriveQueryValue(DRIVE_EXAM_IMAGES_ROOT)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+  );
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${rootQuery}&fields=files(id,name,webViewLink)&pageSize=5`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const latencyMs = Date.now() - startedAt;
+
+  if (res.status === 401) {
+    clearGoogleAccessToken();
+    return {
+      connected: false,
+      latencyMs,
+      email: null,
+      error: 'Google Drive session expired. Please reconnect your Gmail account.',
+    };
+  }
+
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => ({}));
+    return {
+      connected: false,
+      latencyMs,
+      email: null,
+      error: errJson?.error?.message || `Google Drive API returned HTTP ${res.status}`,
+    };
+  }
+
+  const data = await res.json();
+  const rootFolder = data.files?.[0] || null;
+
+  let email: string | null = null;
+  let displayName: string | null = null;
+  try {
+    const aboutRes = await fetch(
+      'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)',
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (aboutRes.ok) {
+      const aboutData = await aboutRes.json();
+      email = aboutData?.user?.emailAddress || null;
+      displayName = aboutData?.user?.displayName || null;
+    }
+  } catch {
+    // non-fatal if Drive about metadata is unavailable
+  }
+
+  return {
+    connected: true,
+    latencyMs,
+    email,
+    displayName,
+    rootFolderId: rootFolder?.id || null,
+    rootWebViewLink: rootFolder?.webViewLink || (rootFolder?.id ? `https://drive.google.com/drive/folders/${rootFolder.id}` : null),
+  };
+}
+
+export async function listDriveExamFoldersSummary(): Promise<DriveStructureSummary> {
+  const token = await getGoogleAccessToken();
+  if (!token) {
+    return {
+      rootFolderId: null,
+      rootWebViewLink: null,
+      examFolders: [],
+      totalFolders: 0,
+      totalImages: 0,
+    };
+  }
+
+  const rootQuery = encodeURIComponent(
+    `name = '${escapeDriveQueryValue(DRIVE_EXAM_IMAGES_ROOT)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+  );
+  const rootRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${rootQuery}&fields=files(id,name,webViewLink)&pageSize=5`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (rootRes.status === 401) {
+    clearGoogleAccessToken();
+    const err: any = new Error('Google Drive session expired. Please reconnect Gmail.');
+    err.code = 'DRIVE_AUTH_REQUIRED';
+    throw err;
+  }
+  if (!rootRes.ok) {
+    throw new Error(`Failed to read Google Drive folders (HTTP ${rootRes.status})`);
+  }
+
+  const rootData = await rootRes.json();
+  const rootFolder = rootData.files?.[0];
+  if (!rootFolder?.id) {
+    return {
+      rootFolderId: null,
+      rootWebViewLink: null,
+      examFolders: [],
+      totalFolders: 0,
+      totalImages: 0,
+    };
+  }
+
+  const rootId = String(rootFolder.id);
+  const childrenQuery = encodeURIComponent(
+    `'${escapeDriveQueryValue(rootId)}' in parents and trashed = false`
+  );
+  const childrenRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${childrenQuery}&fields=files(id,name,mimeType,webViewLink)&pageSize=100&orderBy=name`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (childrenRes.status === 401) {
+    clearGoogleAccessToken();
+    const err: any = new Error('Google Drive session expired.');
+    err.code = 'DRIVE_AUTH_REQUIRED';
+    throw err;
+  }
+  const childrenData = childrenRes.ok ? await childrenRes.json() : { files: [] };
+  const childItems: any[] = Array.isArray(childrenData.files) ? childrenData.files : [];
+
+  const folderMime = 'application/vnd.google-apps.folder';
+  const subFoldersRaw = childItems.filter((f) => f.mimeType === folderMime).slice(0, 25);
+  let totalImages = childItems.filter((f) => f.mimeType !== folderMime).length;
+  let totalFolders = subFoldersRaw.length;
+
+  const examFolders: DriveExamFolderInfo[] = await Promise.all(
+    subFoldersRaw.map(async (ef) => {
+      const efQuery = encodeURIComponent(
+        `'${escapeDriveQueryValue(String(ef.id))}' in parents and trashed = false`
+      );
+      const efRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${efQuery}&fields=files(id,name,mimeType,webViewLink)&pageSize=100&orderBy=name`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const efData = efRes.ok ? await efRes.json() : { files: [] };
+      const efItems: any[] = Array.isArray(efData.files) ? efData.files : [];
+      const subjectDirs = efItems.filter((item) => item.mimeType === folderMime).slice(0, 20);
+      const directImageCount = efItems.filter((item) => item.mimeType !== folderMime).length;
+      totalImages += directImageCount;
+      totalFolders += subjectDirs.length;
+
+      const subjects: DriveSubjectFolderInfo[] = await Promise.all(
+        subjectDirs.map(async (sf) => {
+          const sfQuery = encodeURIComponent(
+            `'${escapeDriveQueryValue(String(sf.id))}' in parents and mimeType != '${folderMime}' and trashed = false`
+          );
+          const sfRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files?q=${sfQuery}&fields=files(id)&pageSize=100`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          const sfData = sfRes.ok ? await sfRes.json() : { files: [] };
+          const imgCount = Array.isArray(sfData.files) ? sfData.files.length : 0;
+          totalImages += imgCount;
+          return {
+            id: String(sf.id),
+            name: String(sf.name),
+            webViewLink: sf.webViewLink || `https://drive.google.com/drive/folders/${sf.id}`,
+            imageCount: imgCount,
+          };
+        })
+      );
+
+      return {
+        id: String(ef.id),
+        name: String(ef.name),
+        webViewLink: ef.webViewLink || `https://drive.google.com/drive/folders/${ef.id}`,
+        subjects,
+        directImageCount,
+      };
+    })
+  );
+
+  return {
+    rootFolderId: rootId,
+    rootWebViewLink: rootFolder.webViewLink || `https://drive.google.com/drive/folders/${rootId}`,
+    examFolders,
+    totalFolders,
+    totalImages,
+  };
+}
+
+export interface ImageDriveUploadOptions {
+  examName?: string | null;
+  subjectName?: string | null;
+  folderSegments?: string[];
+  autoConnect?: boolean;
+}
+
+export async function uploadImageToDrive(
+  file: File,
+  options?: ImageDriveUploadOptions
+): Promise<DriveUploadResult> {
+  const segments =
+    options?.folderSegments && options.folderSegments.length > 0
+      ? options.folderSegments
+      : resolveExamSubjectFolderSegments(options?.examName, options?.subjectName);
+
+  return uploadFileToDrive(file, segments, {
+    strictDrive: true,
+    autoConnect: options?.autoConnect !== false,
+  });
+}
+
+export async function uploadDataUrlImageToDrive(
+  dataUrl: string,
+  options?: ImageDriveUploadOptions & { filenameBase?: string }
+): Promise<DriveUploadResult> {
+  const file = await dataUrlToUploadableFile(dataUrl, options?.filenameBase || 'pasted_diagram');
+  return uploadImageToDrive(file, options);
+}
+
+export async function uploadSourcePdfToDrive(file: File): Promise<DriveUploadResult> {
+  const isPdf =
+    file.type.toLowerCase() === 'application/pdf' ||
+    file.name.toLowerCase().endsWith('.pdf');
+  if (!isPdf) {
+    throw new Error('Only PDF (.pdf) documents are supported for Source PYQ PDF Archival.');
+  }
+  return uploadFileToDrive(file, DRIVE_SOURCE_PDF_FOLDER_NAME, { strictDrive: true });
 }
 
 const IMAGE_FIELD_KEYS = [
@@ -317,40 +694,107 @@ const IMAGE_FIELD_KEYS = [
   'option_d_image',
 ];
 
-/**
- * When Google Drive is connected, automatically uploads any embedded data:image/...
- * diagrams in bulk CSV/JSON rows to Google Drive ("Pariksha CBT Exam Images") so
- * Drive URLs (not base64) are stored in SQLite + Firestore.
- * If Drive is not connected or an upload hits an auth error, returns rows cleanly
- * so the backend persists safe local /uploads/diag_*.ext URLs instead of dropping them.
- */
-export async function resolveDiagramUrlsForBulkRows<T extends Record<string, any>>(
-  rows: T[],
-  onProgress?: (completed: number, total: number) => void
-): Promise<{ rows: T[]; uploadedCount: number; failedCount: number }> {
-  if (!Array.isArray(rows) || rows.length === 0 || !hasGoogleDriveToken()) {
-    return { rows, uploadedCount: 0, failedCount: 0 };
-  }
+const DATA_IMAGE_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i;
 
-  const uniqueDataUrls: string[] = [];
-  const seen = new Set<string>();
-
+export function hasEmbeddedDiagramsInRows(rows: Record<string, any>[]): boolean {
+  if (!Array.isArray(rows) || rows.length === 0) return false;
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
     for (const key of IMAGE_FIELD_KEYS) {
       const val = row[key];
+      if (typeof val === 'string' && DATA_IMAGE_REGEX.test(val.trim())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface BulkDiagramResolutionOptions {
+  examName?: string | null;
+  resolveExamName?: (row: Record<string, any>) => string | undefined | null;
+  resolveSubjectName?: (row: Record<string, any>) => string | undefined | null;
+  autoConnect?: boolean;
+  onProgress?: (completed: number, total: number) => void;
+}
+
+/**
+ * Automatically uploads any embedded data:image/... diagrams in bulk CSV/JSON/AI rows
+ * to Google Drive inside "Pariksha CBT Exam Images / <Exam Name> / <Subject Name>",
+ * auto-connecting Google Drive first if needed, so clean Drive URLs are pasted into rows.
+ */
+export async function resolveDiagramUrlsForBulkRows<T extends Record<string, any>>(
+  rows: T[],
+  optionsOrCallback?: BulkDiagramResolutionOptions | ((completed: number, total: number) => void)
+): Promise<{ rows: T[]; uploadedCount: number; failedCount: number }> {
+  const options: BulkDiagramResolutionOptions =
+    typeof optionsOrCallback === 'function' ? { onProgress: optionsOrCallback } : optionsOrCallback || {};
+
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { rows, uploadedCount: 0, failedCount: 0 };
+  }
+
+  interface PendingDiagramTask {
+    cacheKey: string;
+    dataUrl: string;
+    examName?: string | null;
+    subjectName?: string | null;
+  }
+
+  const tasks: PendingDiagramTask[] = [];
+  const seen = new Set<string>();
+
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const rowExam =
+      options.resolveExamName?.(row) ||
+      options.examName ||
+      row.source_exam ||
+      row.exam_name ||
+      row.exam ||
+      '';
+    const rowSubject =
+      options.resolveSubjectName?.(row) ||
+      row.subjectName ||
+      row.subject_name ||
+      row.subject ||
+      '';
+    const folderPath = formatDriveFolderPath(rowExam, rowSubject);
+
+    for (const key of IMAGE_FIELD_KEYS) {
+      const val = row[key];
       if (typeof val === 'string') {
         const trimmed = val.trim();
-        if (/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i.test(trimmed) && !seen.has(trimmed)) {
-          seen.add(trimmed);
-          uniqueDataUrls.push(trimmed);
+        if (DATA_IMAGE_REGEX.test(trimmed)) {
+          const cacheKey = `${folderPath}::${trimmed}`;
+          if (!seen.has(cacheKey)) {
+            seen.add(cacheKey);
+            tasks.push({
+              cacheKey,
+              dataUrl: trimmed,
+              examName: rowExam,
+              subjectName: rowSubject,
+            });
+          }
         }
       }
     }
   }
 
-  if (uniqueDataUrls.length === 0) {
+  if (tasks.length === 0) {
     return { rows, uploadedCount: 0, failedCount: 0 };
+  }
+
+  if (!hasGoogleDriveToken()) {
+    if (options.autoConnect !== false) {
+      try {
+        await connectGoogleDrive();
+      } catch {
+        return { rows, uploadedCount: 0, failedCount: tasks.length };
+      }
+    } else {
+      return { rows, uploadedCount: 0, failedCount: 0 };
+    }
   }
 
   const resolvedMap = new Map<string, string>();
@@ -363,23 +807,28 @@ export async function resolveDiagramUrlsForBulkRows<T extends Record<string, any
   let cursor = 0;
 
   async function worker() {
-    while (cursor < uniqueDataUrls.length && !authAborted) {
+    while (cursor < tasks.length && !authAborted) {
       const idx = cursor++;
-      const dataUrl = uniqueDataUrls[idx];
+      const task = tasks[idx];
       try {
-        const file = await dataUrlToUploadableFile(dataUrl, `cbt_diagram_${idx + 1}`);
+        const file = await dataUrlToUploadableFile(task.dataUrl, `cbt_diagram_${idx + 1}`);
         let res: DriveUploadResult | null = null;
+        const uploadOpts: ImageDriveUploadOptions = {
+          examName: task.examName,
+          subjectName: task.subjectName,
+          autoConnect: false,
+        };
         try {
-          res = await uploadImageToDrive(file);
+          res = await uploadImageToDrive(file, uploadOpts);
         } catch (firstErr: any) {
           if (firstErr?.code === 'DRIVE_AUTH_REQUIRED') {
             throw firstErr;
           }
           await new Promise((r) => setTimeout(r, 350));
-          res = await uploadImageToDrive(file);
+          res = await uploadImageToDrive(file, uploadOpts);
         }
         if (res.success && res.directUrl) {
-          resolvedMap.set(dataUrl, res.directUrl);
+          resolvedMap.set(task.cacheKey, res.directUrl);
           uploadedCount++;
         } else {
           failedCount++;
@@ -391,13 +840,13 @@ export async function resolveDiagramUrlsForBulkRows<T extends Record<string, any
         }
       } finally {
         completed++;
-        onProgress?.(completed, uniqueDataUrls.length);
+        options.onProgress?.(completed, tasks.length);
       }
     }
   }
 
   await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, uniqueDataUrls.length) }, () => worker())
+    Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, () => worker())
   );
 
   if (resolvedMap.size === 0) {
@@ -406,12 +855,27 @@ export async function resolveDiagramUrlsForBulkRows<T extends Record<string, any
 
   const nextRows = rows.map((row) => {
     if (!row || typeof row !== 'object') return row;
+    const rowExam =
+      options.resolveExamName?.(row) ||
+      options.examName ||
+      row.source_exam ||
+      row.exam_name ||
+      row.exam ||
+      '';
+    const rowSubject =
+      options.resolveSubjectName?.(row) ||
+      row.subjectName ||
+      row.subject_name ||
+      row.subject ||
+      '';
+    const folderPath = formatDriveFolderPath(rowExam, rowSubject);
+
     let mutated = false;
     const copy: Record<string, any> = { ...row };
     for (const key of IMAGE_FIELD_KEYS) {
       const val = copy[key];
       if (typeof val === 'string') {
-        const mapped = resolvedMap.get(val.trim());
+        const mapped = resolvedMap.get(`${folderPath}::${val.trim()}`);
         if (mapped) {
           copy[key] = mapped;
           mutated = true;

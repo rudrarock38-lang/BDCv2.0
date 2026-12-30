@@ -231,24 +231,25 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
 
   return (
     <div className="max-w-6xl mx-auto px-3.5 sm:px-6 py-5 sm:py-8 space-y-5 sm:space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
         <button
+          type="button"
           onClick={onBackToDashboard}
-          className="w-full sm:w-auto min-h-[44px] text-xs font-bold text-slate-700 hover:text-slate-950 active:bg-slate-100 flex items-center justify-center space-x-1.5 transition bg-white px-4 py-2.5 rounded-xl border border-slate-200 shadow-2xs cursor-pointer"
+          className="w-full sm:w-auto min-h-[44px] text-xs font-bold text-slate-700 hover:text-slate-950 active:bg-slate-100 flex items-center justify-center gap-1.5 transition bg-white px-4 py-2.5 rounded-xl border border-slate-200 shadow-2xs cursor-pointer whitespace-nowrap shrink-0"
         >
-          <ArrowLeft className="w-4 h-4" />
+          <ArrowLeft className="w-4 h-4 shrink-0" />
           <span>Back to Dashboard</span>
         </button>
 
-        <div className="flex flex-col sm:flex-row items-center gap-2.5 w-full sm:w-auto">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
           {onReattemptExam && isReattemptAllowedByAdmin && (
             <button
               type="button"
               disabled={reattemptLoading}
               onClick={handleReattemptExam}
-              className="w-full sm:w-auto min-h-[44px] text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 flex items-center justify-center space-x-1.5 transition px-4 py-2.5 rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+              className="w-full sm:w-auto min-h-[44px] text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 flex items-center justify-center gap-1.5 transition px-4 py-2.5 rounded-xl shadow-xs cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
-              <RotateCcw className={`w-4 h-4 ${reattemptLoading ? 'animate-spin' : ''}`} />
+              <RotateCcw className={`w-4 h-4 shrink-0 ${reattemptLoading ? 'animate-spin' : ''}`} />
               <span>{reattemptLoading ? 'Starting Session...' : 'Re-attempt Examination'}</span>
             </button>
           )}
@@ -256,24 +257,24 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
           <button
             type="button"
             onClick={() => setShowOfficialMarksheet(true)}
-            className="w-full sm:w-auto min-h-[44px] text-xs font-bold text-indigo-700 hover:text-indigo-900 active:bg-indigo-200 bg-indigo-50 hover:bg-indigo-100 flex items-center justify-center space-x-1.5 transition px-4 py-2.5 rounded-xl border border-indigo-200 shadow-2xs cursor-pointer"
+            className="w-full sm:w-auto min-h-[44px] text-xs font-bold text-indigo-700 hover:text-indigo-900 active:bg-indigo-200 bg-indigo-50 hover:bg-indigo-100 flex items-center justify-center gap-1.5 transition px-4 py-2.5 rounded-xl border border-indigo-200 shadow-2xs cursor-pointer whitespace-nowrap"
           >
-            <Printer className="w-4 h-4 text-indigo-600" />
-            <span>Print / Download Official Marksheet (PDF)</span>
+            <Printer className="w-4 h-4 text-indigo-600 shrink-0" />
+            <span>Official Marksheet (PDF)</span>
           </button>
         </div>
       </div>
 
       {reattemptError && (
         <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center justify-between gap-3">
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
             <span className="font-semibold">{reattemptError}</span>
           </div>
           <button
             type="button"
             onClick={() => setReattemptError(null)}
-            className="p-1 rounded-lg hover:bg-rose-100 cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-rose-100 cursor-pointer"
           >
             <X className="w-4 h-4 text-rose-700" />
           </button>
@@ -281,85 +282,82 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
       )}
 
       {/* Scorecard Hero Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-blue-950 to-indigo-950 rounded-2xl sm:rounded-3xl p-5 sm:p-8 text-white shadow-xl border border-slate-800">
+      <div className="bg-[#0F172A] bg-arch-grid rounded-2xl p-5 sm:p-8 text-white shadow-lg border border-slate-800">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5 sm:gap-6">
-          <div className="space-y-2">
-            <div className="flex items-center space-x-2">
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                Exam Completed
-              </span>
-              <span className="text-xs text-slate-400 font-mono">Roll: {result.roll_number}</span>
+          <div className="space-y-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono font-semibold uppercase tracking-wider text-slate-400">
+              <span className="text-emerald-400">Exam Completed</span>
+              <span className="text-slate-600">·</span>
+              <span>Roll: {result.roll_number}</span>
             </div>
-            <h1 className="text-xl sm:text-2xl md:text-3xl font-black tracking-tight text-white">
+            <h1 className="text-xl sm:text-2xl md:text-3xl font-display font-extrabold tracking-tight text-white text-balance">
               {result.exam_name}
             </h1>
             <p className="text-xs text-slate-300">
-              Candidate: <strong>{result.student_name}</strong> | Submitted:{' '}
+              Candidate: <strong>{result.student_name}</strong> · Submitted:{' '}
               {result.created_at && !Number.isNaN(new Date(result.created_at).getTime())
                 ? new Date(result.created_at).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
                 : 'N/A'}
             </p>
           </div>
 
-          <div className="bg-white/10 backdrop-blur-md rounded-2xl p-4 sm:p-5 border border-white/15 text-left sm:text-right w-full sm:w-auto sm:min-w-[180px] min-w-0">
-            <div className="text-[10px] sm:text-[11px] text-slate-300 font-medium uppercase tracking-wider">
+          <div className="bg-slate-900/90 rounded-2xl p-4 sm:p-5 border border-white/15 text-left sm:text-right w-full sm:w-auto sm:min-w-[190px] min-w-0 shrink-0 tabular-nums">
+            <div className="text-[10px] sm:text-[11px] text-slate-400 font-semibold uppercase tracking-wider">
               Total Final Score
             </div>
-            <div className="text-2xl sm:text-3xl md:text-4xl font-black text-emerald-400 mt-0.5">
+            <div className="text-2xl sm:text-3xl md:text-4xl font-display font-extrabold text-emerald-400 mt-0.5">
               {Number(result.final_score || 0).toFixed(2)}
-              <span className="text-xs sm:text-sm font-normal text-slate-300 ml-1">
+              <span className="text-xs sm:text-sm font-normal text-slate-400 ml-1">
                 / {maxMarks} Marks
               </span>
             </div>
-            <div className="text-xs font-semibold text-blue-200 mt-1 flex items-center sm:justify-end space-x-2">
+            <div className="text-xs font-mono font-semibold text-blue-300 mt-1 flex items-center sm:justify-end gap-2">
               <span>{Number(result.percentage || 0).toFixed(1)}%</span>
-              <span>•</span>
-              <span className="px-2 py-0.5 rounded bg-blue-500/30 border border-blue-400/40 text-blue-200">
-                Rank #{result.rank || 1}
-              </span>
+              <span className="text-slate-600">·</span>
+              <span className="text-amber-300">Rank #{result.rank || 1}</span>
             </div>
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3 mt-5 pt-5 sm:mt-6 sm:pt-6 border-t border-white/10 text-center">
-          <div className="bg-white/5 rounded-xl p-2.5 sm:p-3 border border-white/10">
-            <span className="text-[10px] sm:text-[11px] text-slate-300 block font-medium">Attempted</span>
-            <span className="text-base sm:text-lg font-black text-white mt-0.5 block">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3 mt-5 pt-5 sm:mt-6 sm:pt-6 border-t border-white/10 text-center tabular-nums">
+          <div className="bg-slate-900/60 rounded-xl p-2.5 sm:p-3 border border-white/10">
+            <span className="text-[10px] sm:text-[11px] text-slate-400 block font-medium">Attempted</span>
+            <span className="text-base sm:text-lg font-display font-extrabold text-white mt-0.5 block">
               {result.attempted} / {result.total_questions}
             </span>
           </div>
 
           <div className="bg-emerald-500/10 rounded-xl p-2.5 sm:p-3 border border-emerald-500/20">
             <span className="text-[10px] sm:text-[11px] text-emerald-300 block font-medium">Correct</span>
-            <span className="text-base sm:text-lg font-black text-emerald-400 mt-0.5 block">
+            <span className="text-base sm:text-lg font-display font-extrabold text-emerald-400 mt-0.5 block">
               +{result.correct} (+{Number(result.marks_obtained || 0).toFixed(1)})
             </span>
           </div>
 
           <div className="bg-rose-500/10 rounded-xl p-2.5 sm:p-3 border border-rose-500/20">
             <span className="text-[10px] sm:text-[11px] text-rose-300 block font-medium">Wrong</span>
-            <span className="text-base sm:text-lg font-black text-rose-400 mt-0.5 block">
+            <span className="text-base sm:text-lg font-display font-extrabold text-rose-400 mt-0.5 block">
               -{result.wrong} (-{Number(result.negative_marks_deducted || 0).toFixed(1)})
             </span>
           </div>
 
-          <div className="bg-white/5 rounded-xl p-2.5 sm:p-3 border border-white/10">
-            <span className="text-[10px] sm:text-[11px] text-slate-300 block font-medium">Unanswered</span>
-            <span className="text-base sm:text-lg font-black text-slate-300 mt-0.5 block">
+          <div className="bg-slate-900/60 rounded-xl p-2.5 sm:p-3 border border-white/10">
+            <span className="text-[10px] sm:text-[11px] text-slate-400 block font-medium">Unanswered</span>
+            <span className="text-base sm:text-lg font-display font-extrabold text-slate-300 mt-0.5 block">
               {result.unanswered}
             </span>
           </div>
 
-          <div className="bg-white/5 rounded-xl p-2.5 sm:p-3 border border-white/10">
-            <span className="text-[10px] sm:text-[11px] text-slate-300 block font-medium">Accuracy</span>
-            <span className="text-base sm:text-lg font-black text-blue-300 mt-0.5 block">
+          <div className="bg-slate-900/60 rounded-xl p-2.5 sm:p-3 border border-white/10">
+            <span className="text-[10px] sm:text-[11px] text-slate-400 block font-medium">Accuracy</span>
+            <span className="text-base sm:text-lg font-display font-extrabold text-blue-300 mt-0.5 block">
               {Number(result.accuracy || 0).toFixed(1)}%
             </span>
           </div>
 
-          <div className="bg-white/5 rounded-xl p-2.5 sm:p-3 border border-white/10">
-            <span className="text-[10px] sm:text-[11px] text-slate-300 block font-medium">Time Taken</span>
-            <span className="text-base sm:text-lg font-black text-amber-300 mt-0.5 block">
+          <div className="bg-slate-900/60 rounded-xl p-2.5 sm:p-3 border border-white/10">
+            <span className="text-[10px] sm:text-[11px] text-slate-400 block font-medium">Time Taken</span>
+            <span className="text-base sm:text-lg font-display font-extrabold text-amber-300 mt-0.5 block">
               {formatMinutes(result.time_taken_seconds || 0)}
             </span>
           </div>
@@ -367,10 +365,11 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
       </div>
 
       {/* Main Tab Switcher */}
-      <div className="flex border-b border-slate-200 bg-white rounded-xl p-1 shadow-2xs overflow-x-auto scrollbar-none flex-nowrap">
+      <div className="grid grid-cols-3 gap-1 border border-slate-200 bg-white rounded-xl p-1 shadow-2xs">
         <button
+          type="button"
           onClick={() => setActiveTab('scorecard')}
-          className={`min-h-[44px] shrink-0 whitespace-nowrap flex-1 py-2.5 sm:py-3 px-3 sm:px-4 rounded-lg font-bold text-xs sm:text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer ${
+          className={`min-h-[44px] py-2 px-2 sm:px-4 rounded-lg font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
             activeTab === 'scorecard'
               ? 'bg-blue-600 text-white shadow-xs'
               : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -378,12 +377,13 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
         >
           <Award className="w-4 h-4 shrink-0" />
           <span>Scorecard</span>
-          <span className="hidden sm:inline"> (Subject-Wise)</span>
+          <span className="hidden md:inline">(Subject-Wise)</span>
         </button>
 
         <button
+          type="button"
           onClick={() => setActiveTab('analytics')}
-          className={`min-h-[44px] shrink-0 whitespace-nowrap flex-1 py-2.5 sm:py-3 px-3 sm:px-4 rounded-lg font-bold text-xs sm:text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer ${
+          className={`min-h-[44px] py-2 px-2 sm:px-4 rounded-lg font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
             activeTab === 'analytics'
               ? 'bg-blue-600 text-white shadow-xs'
               : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -394,8 +394,9 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
         </button>
 
         <button
+          type="button"
           onClick={() => setActiveTab('solutions')}
-          className={`min-h-[44px] shrink-0 whitespace-nowrap flex-1 py-2.5 sm:py-3 px-3 sm:px-4 rounded-lg font-bold text-xs sm:text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer ${
+          className={`min-h-[44px] py-2 px-2 sm:px-4 rounded-lg font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
             activeTab === 'solutions'
               ? 'bg-blue-600 text-white shadow-xs'
               : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -403,7 +404,7 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
         >
           <BookOpen className="w-4 h-4 shrink-0" />
           <span>Solutions</span>
-          <span className="hidden sm:inline"> & Explanations</span>
+          <span className="hidden md:inline">& Keys</span>
         </button>
       </div>
 
@@ -423,7 +424,7 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
 
               <button
                 onClick={() => setActiveTab('analytics')}
-                className="px-4 py-2 rounded-xl bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-bold flex items-center space-x-1.5 transition border border-blue-200 cursor-pointer"
+                className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-xl bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-bold flex items-center justify-center space-x-1.5 transition border border-blue-200 cursor-pointer"
               >
                 <BarChart3 className="w-3.5 h-3.5" />
                 <span>View Full Analytics</span>
@@ -512,8 +513,46 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
             <div className="p-4 sm:p-5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-extrabold text-slate-900">Detailed Subject Performance Table</h3>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+            {/* Mobile Subject Performance Cards */}
+            <div className="md:hidden divide-y divide-slate-200 tabular-nums">
+              {subjectBreakdown.map((s) => (
+                <div key={s.subject_id} className="p-4 space-y-2.5 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-bold text-slate-900 text-sm">{s.subject_name}</span>
+                    <span className="font-black text-slate-950 whitespace-nowrap">
+                      {Number(s.final_score ?? 0) > 0 ? `+${Number(s.final_score ?? 0).toFixed(2)}` : Number(s.final_score ?? 0).toFixed(2)} / {s.max_marks}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 rounded-xl p-2 border border-slate-200/70">
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">Att / Qs</span>
+                      <span className="font-bold text-slate-800">{s.attempted} / {s.total_questions}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">Right / Wrong</span>
+                      <span className="font-bold">
+                        <span className="text-emerald-600">+{s.correct}</span>
+                        <span className="text-slate-300 mx-1">/</span>
+                        <span className="text-rose-600">-{s.wrong}</span>
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">Accuracy</span>
+                      <span className="font-bold text-blue-700">{Number(s.accuracy ?? 0).toFixed(1)}%</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
+                    <span>Gained: <strong className="text-emerald-700">+{Number(s.marks_obtained ?? 0).toFixed(2)}</strong></span>
+                    <span>Penalty: <strong className="text-rose-700">{Number(s.negative_marks_deducted ?? 0) > 0 ? `-${Number(s.negative_marks_deducted ?? 0).toFixed(2)}` : '0.00'}</strong></span>
+                    <span>Skip: <strong className="text-slate-700">{s.unanswered}</strong></span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Subject Performance Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs tabular-nums">
                 <thead className="bg-slate-100/80 text-slate-700 uppercase font-black tracking-wider text-[10px] border-b border-slate-200">
                   <tr>
                     <th className="p-3.5">Subject</th>
@@ -561,7 +600,7 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
             </div>
             <button
               onClick={() => setActiveTab('solutions')}
-              className="px-5 py-2.5 rounded-xl bg-slate-900 text-white font-bold text-xs hover:bg-slate-800 transition flex items-center space-x-1.5 cursor-pointer"
+              className="w-full sm:w-auto min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-900 text-white font-bold text-xs hover:bg-slate-800 transition flex items-center justify-center space-x-1.5 cursor-pointer"
             >
               <BookOpen className="w-4 h-4" />
               <span>View All Solutions & Explanations</span>
@@ -572,44 +611,44 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
 
       {activeTab === 'analytics' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="bg-linear-to-br from-emerald-50 to-teal-50 border border-emerald-200 rounded-2xl p-5 space-y-2 shadow-2xs">
-              <div className="flex items-center space-x-2 text-emerald-800">
-                <TrendingUp className="w-5 h-5 text-emerald-600" />
-                <span className="text-xs font-black uppercase tracking-wider">Strongest Subject</span>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 tabular-nums">
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2 shadow-2xs">
+              <div className="flex items-center gap-2 text-emerald-700">
+                <TrendingUp className="w-4 h-4 shrink-0" />
+                <span className="text-xs font-bold uppercase tracking-wider">Strongest Subject</span>
               </div>
-              <h3 className="text-lg font-black text-emerald-950">
+              <h3 className="text-lg font-display font-bold text-slate-900">
                 {analytics?.strongest_subject || 'General'}
               </h3>
-              <p className="text-xs text-emerald-700 leading-relaxed">
+              <p className="text-xs text-slate-600 leading-relaxed">
                 Highest marks and positive score achieved in this subject. Keep maintaining this solid foundation.
               </p>
             </div>
 
-            <div className="bg-linear-to-br from-amber-50 to-orange-50 border border-amber-200 rounded-2xl p-5 space-y-2 shadow-2xs">
-              <div className="flex items-center space-x-2 text-amber-800">
-                <Flame className="w-5 h-5 text-amber-600" />
-                <span className="text-xs font-black uppercase tracking-wider">Needs Improvement</span>
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2 shadow-2xs">
+              <div className="flex items-center gap-2 text-amber-700">
+                <Flame className="w-4 h-4 shrink-0" />
+                <span className="text-xs font-bold uppercase tracking-wider">Needs Improvement</span>
               </div>
-              <h3 className="text-lg font-black text-amber-950">
+              <h3 className="text-lg font-display font-bold text-slate-900">
                 {analytics?.weakest_subject || 'None'}
               </h3>
-              <p className="text-xs text-amber-700 leading-relaxed">
+              <p className="text-xs text-slate-600 leading-relaxed">
                 Area with highest negative marking or lower accuracy. Focus your next revision rounds here.
               </p>
             </div>
 
-            <div className="bg-linear-to-br from-rose-50 to-red-50 border border-rose-200 rounded-2xl p-5 space-y-2 shadow-2xs">
-              <div className="flex items-center space-x-2 text-rose-800">
-                <ShieldAlert className="w-5 h-5 text-rose-600" />
-                <span className="text-xs font-black uppercase tracking-wider">Penalty Deductions</span>
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2 shadow-2xs">
+              <div className="flex items-center gap-2 text-rose-700">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span className="text-xs font-bold uppercase tracking-wider">Penalty Deductions</span>
               </div>
-              <h3 className="text-lg font-black text-rose-950">
+              <h3 className="text-lg font-display font-bold text-rose-700">
                 -{Number(result.negative_marks_deducted || 0).toFixed(2)} Marks Lost
               </h3>
-              <p className="text-xs text-rose-700 leading-relaxed">
-                Marks lost to incorrect answers. Eliminating guesswork would have elevated your score to{' '}
-                <strong>{(Number(result.final_score || 0) + Number(result.negative_marks_deducted || 0)).toFixed(2)}</strong>!
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Eliminating guesswork would have elevated your score to{' '}
+                <strong className="text-slate-900">{(Number(result.final_score || 0) + Number(result.negative_marks_deducted || 0)).toFixed(2)}</strong>.
               </p>
             </div>
           </div>
@@ -769,11 +808,11 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full sm:w-auto">
               <select
                 value={selectedSubjectFilter}
                 onChange={(e) => setSelectedSubjectFilter(e.target.value)}
-                className="w-full sm:w-auto min-w-0 max-w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 shadow-2xs focus:ring-2 focus:ring-blue-500"
+                className="w-full sm:w-auto min-h-[44px] min-w-0 max-w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-sm sm:text-xs font-bold text-slate-700 shadow-2xs focus:ring-2 focus:ring-blue-500"
               >
                 <option value="all">All Subjects</option>
                 {subjectBreakdown.map((s) => (
@@ -783,10 +822,10 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                 ))}
               </select>
 
-              <div className="flex flex-wrap items-center gap-1 bg-slate-200/80 p-1 rounded-xl text-xs font-bold w-full sm:w-auto">
+              <div className="grid grid-cols-2 sm:inline-flex items-center gap-1.5 sm:gap-1 bg-slate-200/80 p-1 rounded-xl text-xs font-bold w-full sm:w-auto tabular-nums">
                 <button
                   onClick={() => setFilter('all')}
-                  className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                  className={`min-h-[42px] sm:min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-lg transition cursor-pointer whitespace-nowrap ${
                     filter === 'all' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -794,7 +833,7 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                 </button>
                 <button
                   onClick={() => setFilter('correct')}
-                  className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                  className={`min-h-[42px] sm:min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-lg transition cursor-pointer whitespace-nowrap ${
                     filter === 'correct' ? 'bg-emerald-600 text-white shadow-2xs' : 'text-emerald-700 hover:text-emerald-900'
                   }`}
                 >
@@ -802,7 +841,7 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                 </button>
                 <button
                   onClick={() => setFilter('wrong')}
-                  className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                  className={`min-h-[42px] sm:min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-lg transition cursor-pointer whitespace-nowrap ${
                     filter === 'wrong' ? 'bg-rose-600 text-white shadow-2xs' : 'text-rose-700 hover:text-rose-900'
                   }`}
                 >
@@ -810,7 +849,7 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                 </button>
                 <button
                   onClick={() => setFilter('unanswered')}
-                  className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                  className={`min-h-[42px] sm:min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-lg transition cursor-pointer whitespace-nowrap ${
                     filter === 'unanswered' ? 'bg-slate-700 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -835,39 +874,43 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                 return (
                   <div key={q.id || idx} className="p-4 sm:p-6 hover:bg-slate-50/50 transition space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
-                      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                        <span className="text-xs font-black px-2.5 py-1 rounded-md bg-slate-900 text-white">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                        <span className="font-display font-bold text-slate-900">
                           Question {q.sort_order || idx + 1}
                         </span>
-                        <span className="text-xs font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
+                        <span className="text-slate-300" aria-hidden="true">·</span>
+                        <span className="font-semibold text-blue-700">
                           {q.subject_name || 'General'}
                         </span>
                         {q.topic_name && (
-                          <span className="text-xs text-slate-500 font-medium hidden sm:inline-block">
-                            • {q.topic_name}
-                          </span>
+                          <>
+                            <span className="text-slate-300 hidden sm:inline" aria-hidden="true">·</span>
+                            <span className="text-slate-500 hidden sm:inline">
+                              {q.topic_name}
+                            </span>
+                          </>
                         )}
                         {q.question_id_code && (
-                          <span className="text-xs text-slate-400 font-mono">#{q.question_id_code}</span>
+                          <span className="text-slate-400 font-mono">#{q.question_id_code}</span>
                         )}
                       </div>
 
-                      <div>
+                      <div className="tabular-nums shrink-0">
                         {isCorrect && (
-                          <span className="px-3 py-1 rounded-lg text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center space-x-1.5 shadow-2xs">
-                            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                            <span>CORRECT (+{q.marks_awarded ?? q.marks ?? 1} Mark)</span>
+                          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700">
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                            <span>Correct (+{q.marks_awarded ?? q.marks ?? 1})</span>
                           </span>
                         )}
                         {isWrong && (
-                          <span className="px-3 py-1 rounded-lg text-xs font-bold bg-rose-100 text-rose-800 border border-rose-300 flex items-center space-x-1.5 shadow-2xs">
-                            <AlertCircle className="w-4 h-4 text-rose-600" />
-                            <span>INCORRECT ({q.marks_awarded} Mark)</span>
+                          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-700">
+                            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                            <span>Incorrect ({q.marks_awarded})</span>
                           </span>
                         )}
                         {!isCorrect && !isWrong && (
-                          <span className="px-3 py-1 rounded-lg text-xs font-bold bg-slate-100 text-slate-700 border border-slate-300">
-                            UNATTEMPTED (0 Marks)
+                          <span className="text-xs font-semibold text-slate-500">
+                            Unattempted (0)
                           </span>
                         )}
                       </div>
@@ -900,6 +943,28 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                               <Eye className="w-3 h-3" /> Click to enlarge diagram
                             </div>
                           </div>
+                        </div>
+                      )}
+
+                      {q.supporting_images && q.supporting_images.length > 0 && (
+                        <div className="pt-1 w-full max-w-2xl mx-auto grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {q.supporting_images.map((supUrl, sIdx) => (
+                            <div
+                              key={`${supUrl}-${sIdx}`}
+                              onClick={() => setEnlargedImageUrl(supUrl)}
+                              className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl cursor-pointer hover:border-blue-400 transition flex flex-col items-center justify-center"
+                            >
+                              <SafeImage
+                                src={supUrl}
+                                alt={`Supporting Figure ${sIdx + 1}`}
+                                className="max-h-48 w-auto max-w-full object-contain rounded-lg"
+                                fallbackLabel={`Figure ${sIdx + 1} unavailable`}
+                              />
+                              <div className="text-[10px] text-blue-600 font-bold mt-1 flex items-center gap-1">
+                                <Eye className="w-3 h-3" /> Figure {sIdx + 1} · Click to enlarge
+                              </div>
+                            </div>
+                          ))}
                         </div>
                       )}
                     </div>
@@ -951,7 +1016,7 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                               {letter}
                             </span>
                             <div className="flex-1 select-text">
-                              <span>{text}</span>
+                              {text && <span>{text}</span>}
                               {hiText && (
                                 <span className="block text-[11px] text-amber-900 font-medium mt-0.5">
                                   {hiText}
@@ -964,12 +1029,12 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                                     e.stopPropagation();
                                     setEnlargedImageUrl(optionImgUrl);
                                   }}
-                                  className="mt-2 inline-block p-1 bg-white border border-slate-200 rounded-lg cursor-pointer hover:border-blue-400"
+                                  className={`${text || hiText ? 'mt-2 ' : ''}inline-block p-1 bg-white border border-slate-200 rounded-lg cursor-pointer hover:border-blue-400`}
                                 >
                                   <SafeImage
                                     src={optionImgUrl}
                                     alt={`Option ${letter} Diagram`}
-                                    className="max-h-24 object-contain rounded"
+                                    className="max-h-28 object-contain rounded"
                                     fallbackLabel={`Option ${letter} image`}
                                   />
                                 </div>

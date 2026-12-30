@@ -4,14 +4,20 @@ import { Exam, Subject, Question } from '../../types';
 import { ConfirmModal } from '../common/ConfirmModal';
 import { DriveImageUploader } from '../common/DriveImageUploader';
 import { ManualExamBuilder } from './ManualExamBuilder';
+import { useAuth } from '../../context/AuthContext';
 import {
   syncQuestionsAndExamToFirestore,
   syncSingleQuestionToFirestore,
   syncExamToFirestore,
   deleteExamFromFirestore,
+  syncVaultFolderToFirestore,
+  syncVaultFileToFirestore,
+  syncSettingsToFirestore,
+  hydrateLocalDbFromFirestore,
+  syncAllLocalDataToFirestore,
 } from '../../lib/firestoreSync';
 import { parseSpreadsheetFile, fileToCleanBase64 } from '../../lib/spreadsheetParser';
-import { resolveDiagramUrlsForBulkRows } from '../../lib/googleDrive';
+import { resolveDiagramUrlsForBulkRows, hasEmbeddedDiagramsInRows } from '../../lib/googleDrive';
 import { hasGoogleDriveToken } from '../../lib/googleAuth';
 import * as XLSX from 'xlsx';
 import {
@@ -42,6 +48,9 @@ import {
   Tag,
   Lock,
   Eye,
+  EyeOff,
+  Unlock,
+  CalendarClock,
   Globe,
   Languages,
   Image as ImageIcon,
@@ -50,7 +59,8 @@ import {
   Ticket,
   ArrowUp,
   ArrowDown,
-  ArrowRight
+  ArrowRight,
+  Calculator as CalculatorIcon
 } from 'lucide-react';
 
 interface ExamManagementProps {
@@ -65,6 +75,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
   onMonitorExam,
   onBulkUploadExam
 }) => {
+  const { loginWithGoogle } = useAuth();
   const [exams, setExams] = useState<Exam[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [bankQuestions, setBankQuestions] = useState<Question[]>([]);
@@ -72,9 +83,18 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
   const [togglingPublishExamId, setTogglingPublishExamId] = useState<string | null>(null);
   const [togglingAdmitCardExamId, setTogglingAdmitCardExamId] = useState<string | null>(null);
   const [togglingReattemptExamId, setTogglingReattemptExamId] = useState<string | null>(null);
+  const [togglingCalculatorExamId, setTogglingCalculatorExamId] = useState<string | null>(null);
+  const [globalCalculatorEnabled, setGlobalCalculatorEnabled] = useState<boolean>(true);
+  const [togglingGlobalCalc, setTogglingGlobalCalc] = useState<boolean>(false);
 
   // Page-level feedback banner (replaces browser alert)
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [pendingCloudExamSync, setPendingCloudExamSync] = useState<{
+    exam: any;
+    questions: Question[];
+    questionIds: string[];
+  } | null>(null);
+  const [syncingCloudAuth, setSyncingCloudAuth] = useState(false);
 
   // Advanced Manual Exam Creation System (Continuous Question Builder)
   const [showManualBuilder, setShowManualBuilder] = useState(false);
@@ -107,6 +127,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
   const [showResultImmediately, setShowResultImmediately] = useState(true);
   const [allowReattempt, setAllowReattempt] = useState(true);
   const [maxAttempts, setMaxAttempts] = useState('0');
+  const [calculatorEnabled, setCalculatorEnabled] = useState(true);
 
   // Step 2: Selected Questions for this exam
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
@@ -161,6 +182,9 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
   const [quickOptCImageUrl, setQuickOptCImageUrl] = useState('');
   const [quickOptDImageUrl, setQuickOptDImageUrl] = useState('');
   const [showQuickOptionImages, setShowQuickOptionImages] = useState(false);
+  const [quickInlineOptImgLetter, setQuickInlineOptImgLetter] = useState<'A' | 'B' | 'C' | 'D' | null>(null);
+  const [uploadPreviewOpenIdx, setUploadPreviewOpenIdx] = useState<number | null>(null);
+  const [showUploadPreviewList, setShowUploadPreviewList] = useState(false);
   const [creatingQuickQ, setCreatingQuickQ] = useState(false);
   const [quickQSuccess, setQuickQSuccess] = useState<string | null>(null);
 
@@ -175,26 +199,55 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
   // Saving state
   const [isSaving, setIsSaving] = useState(false);
 
+  // Per-exam Access Control (Hide/Show, Lock/Unlock, Schedule)
+  const [togglingAccessExamId, setTogglingAccessExamId] = useState<string | null>(null);
+  const [scheduleModalExam, setScheduleModalExam] = useState<Exam | null>(null);
+  const [scheduleDate, setScheduleDate] = useState('');
+  const [scheduleHour12, setScheduleHour12] = useState('09');
+  const [scheduleMinute, setScheduleMinute] = useState('00');
+  const [schedulePeriod, setSchedulePeriod] = useState<'AM' | 'PM'>('AM');
+  const [savingSchedule, setSavingSchedule] = useState(false);
+
   const computeTotalMarks = (ids: string[], questions: Question[] = bankQuestions) => {
     const qMap = new Map(questions.map((q) => [q.id, q]));
     return ids.reduce((sum, id) => sum + (Number(qMap.get(id)?.marks) || 1), 0);
   };
 
   useEffect(() => {
-    loadInitialData();
+    let active = true;
+    const init = async () => {
+      await hydrateLocalDbFromFirestore().catch(() => null);
+      if (active) await loadInitialData();
+    };
+    void init();
+
+    const onCloudHydrated = () => {
+      if (active) void loadInitialData();
+    };
+    window.addEventListener('pariksha:cloud-hydrated', onCloudHydrated);
+    return () => {
+      active = false;
+      window.removeEventListener('pariksha:cloud-hydrated', onCloudHydrated);
+    };
   }, []);
 
   const loadInitialData = async () => {
     setLoading(true);
     try {
-      const [allExams, allSubjects, allQuestions] = await Promise.all([
+      const [allExams, allSubjects, allQuestions, settingsData] = await Promise.all([
         api.getExams({ role: 'admin' }),
         api.getSubjects(),
-        api.getQuestions()
+        api.getQuestions(),
+        api.getSettings().catch(() => ({}))
       ]);
       setExams(allExams);
       setSubjects(allSubjects);
       setBankQuestions(allQuestions);
+      if (settingsData && settingsData.student_calculator_enabled !== undefined) {
+        setGlobalCalculatorEnabled(settingsData.student_calculator_enabled !== 'false');
+      } else if (Array.isArray(allExams) && allExams.length > 0 && allExams[0].global_calculator_enabled !== undefined) {
+        setGlobalCalculatorEnabled(Boolean(allExams[0].global_calculator_enabled));
+      }
     } catch (err: any) {
       setStatusMessage({ type: 'error', text: err.message || 'Error loading examinations & subjects.' });
     } finally {
@@ -207,9 +260,11 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
     const target = exam.results_published === 0 ? true : false;
     try {
       await api.publishExamResults(exam.id, target);
+      const updatedExam = { ...exam, results_published: target ? 1 : 0 };
       setExams((prev) =>
-        prev.map((e) => (e.id === exam.id ? { ...e, results_published: target ? 1 : 0 } : e))
+        prev.map((e) => (e.id === exam.id ? updatedExam : e))
       );
+      void syncExamToFirestore(updatedExam);
     } catch (err: any) {
       setStatusMessage({ type: 'error', text: err.message || 'Failed to update result publication status' });
     } finally {
@@ -222,9 +277,11 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
     const target = exam.admit_card_enabled === 0 ? true : false;
     try {
       await api.updateExamAdmitCard(exam.id, target);
+      const updatedExam = { ...exam, admit_card_enabled: target ? 1 : 0 };
       setExams((prev) =>
-        prev.map((e) => (e.id === exam.id ? { ...e, admit_card_enabled: target ? 1 : 0 } : e))
+        prev.map((e) => (e.id === exam.id ? updatedExam : e))
       );
+      void syncExamToFirestore(updatedExam);
     } catch (err: any) {
       setStatusMessage({ type: 'error', text: err.message || 'Failed to update exam admit card status' });
     } finally {
@@ -238,13 +295,180 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
     const target = !currentAllowed;
     try {
       await api.updateExamReattempt(exam.id, target, exam.max_attempts || 0);
+      const updatedExam = { ...exam, allow_reattempt: target ? 1 : 0 };
       setExams((prev) =>
-        prev.map((e) => (e.id === exam.id ? { ...e, allow_reattempt: target ? 1 : 0 } : e))
+        prev.map((e) => (e.id === exam.id ? updatedExam : e))
       );
+      void syncExamToFirestore(updatedExam);
     } catch (err: any) {
       setStatusMessage({ type: 'error', text: err.message || 'Failed to update re-attempt permissions' });
     } finally {
       setTogglingReattemptExamId(null);
+    }
+  };
+
+  const handleToggleExamCalculator = async (exam: Exam) => {
+    setTogglingCalculatorExamId(exam.id);
+    const currentEnabled = exam.calculator_enabled !== 0 && exam.calculator_enabled !== false;
+    const target = !currentEnabled;
+    try {
+      await api.updateExamCalculator(exam.id, target);
+      const updatedExam = { ...exam, calculator_enabled: target ? 1 : 0 };
+      setExams((prev) =>
+        prev.map((e) => (e.id === exam.id ? updatedExam : e))
+      );
+      void syncExamToFirestore(updatedExam);
+      setStatusMessage({
+        type: 'success',
+        text: `Calculator ${target ? 'enabled' : 'disabled'} for "${exam.name}".`,
+      });
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: err.message || 'Failed to update exam calculator setting' });
+    } finally {
+      setTogglingCalculatorExamId(null);
+    }
+  };
+
+  const handleToggleExamVisibility = async (exam: Exam) => {
+    setTogglingAccessExamId(exam.id);
+    const currentlyVisible = exam.is_active !== 0 && exam.is_active !== false;
+    const nextVisible = !currentlyVisible;
+    try {
+      const updated = await api.updateExamAccessControl(exam.id, { is_active: nextVisible ? 1 : 0 });
+      const merged = { ...exam, ...updated, is_active: nextVisible ? 1 : 0 };
+      setExams((prev) => prev.map((e) => (e.id === exam.id ? merged : e)));
+      void syncExamToFirestore(merged);
+      setStatusMessage({
+        type: 'success',
+        text: nextVisible
+          ? `"${exam.name}" is now visible on Student Panel.`
+          : `"${exam.name}" is now hidden from Student Panel.`,
+      });
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: err.message || 'Failed to update exam visibility' });
+    } finally {
+      setTogglingAccessExamId(null);
+    }
+  };
+
+  const handleToggleExamLock = async (exam: Exam) => {
+    setTogglingAccessExamId(exam.id);
+    const currentlyLocked = exam.is_locked === 1 || exam.is_locked === true;
+    const nextLocked = !currentlyLocked;
+    try {
+      const updated = await api.updateExamAccessControl(exam.id, { is_locked: nextLocked ? 1 : 0 });
+      const merged = { ...exam, ...updated, is_locked: nextLocked ? 1 : 0 };
+      setExams((prev) => prev.map((e) => (e.id === exam.id ? merged : e)));
+      void syncExamToFirestore(merged);
+      setStatusMessage({
+        type: 'success',
+        text: nextLocked
+          ? `"${exam.name}" is now locked for students.`
+          : `"${exam.name}" is now unlocked for students.`,
+      });
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: err.message || 'Failed to update exam lock state' });
+    } finally {
+      setTogglingAccessExamId(null);
+    }
+  };
+
+  const applyDateToScheduleState = (d: Date) => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    setScheduleDate(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+    const h24 = d.getHours();
+    setSchedulePeriod(h24 >= 12 ? 'PM' : 'AM');
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    setScheduleHour12(pad(h12));
+    setScheduleMinute(pad(d.getMinutes()));
+  };
+
+  const getScheduledDateObject = (): Date | null => {
+    if (!scheduleDate) return null;
+    const [yr, mo, dy] = scheduleDate.split('-').map(Number);
+    if (!yr || !mo || !dy) return null;
+    let h24 = Number(scheduleHour12) % 12;
+    if (schedulePeriod === 'PM') h24 += 12;
+    const min = Math.max(0, Math.min(59, Number(scheduleMinute) || 0));
+    const d = new Date(yr, mo - 1, dy, h24, min, 0, 0);
+    return Number.isNaN(d.getTime()) ? null : d;
+  };
+
+  const openScheduleModal = (exam: Exam) => {
+    setScheduleModalExam(exam);
+    if (exam.start_datetime) {
+      const d = new Date(exam.start_datetime);
+      if (!Number.isNaN(d.getTime())) {
+        applyDateToScheduleState(d);
+        return;
+      }
+    }
+    const nextHour = new Date(Date.now() + 60 * 60 * 1000);
+    nextHour.setMinutes(0, 0, 0);
+    applyDateToScheduleState(nextHour);
+  };
+
+  const handleSaveExamSchedule = async (mode: 'scheduled' | 'live') => {
+    if (!scheduleModalExam) return;
+    setSavingSchedule(true);
+    try {
+      const targetDate = mode === 'scheduled' ? getScheduledDateObject() : null;
+      const payload =
+        mode === 'scheduled' && targetDate
+          ? {
+              status: 'scheduled' as const,
+              is_active: 1,
+              is_locked: 0,
+              start_datetime: targetDate.toISOString(),
+            }
+          : {
+              status: 'live' as const,
+              is_active: 1,
+              start_datetime: new Date().toISOString(),
+            };
+      const updated = await api.updateExamAccessControl(scheduleModalExam.id, payload);
+      const merged = { ...scheduleModalExam, ...updated };
+      setExams((prev) => prev.map((e) => (e.id === scheduleModalExam.id ? merged : e)));
+      void syncExamToFirestore(merged);
+      setStatusMessage({
+        type: 'success',
+        text:
+          mode === 'scheduled'
+            ? `"${scheduleModalExam.name}" scheduled to open on ${new Date(payload.start_datetime).toLocaleString('en-IN', {
+                day: '2-digit',
+                month: 'short',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+                hour12: true,
+              })}.`
+            : `"${scheduleModalExam.name}" is now live immediately.`,
+      });
+      setScheduleModalExam(null);
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: err.message || 'Failed to update exam schedule' });
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const handleToggleGlobalCalculator = async () => {
+    setTogglingGlobalCalc(true);
+    const target = !globalCalculatorEnabled;
+    try {
+      await api.toggleCalculatorSetting(target);
+      setGlobalCalculatorEnabled(target);
+      void syncSettingsToFirestore({ student_calculator_enabled: target ? 'true' : 'false' });
+      setStatusMessage({
+        type: 'success',
+        text: target
+          ? 'Student Exam Calculator turned ON globally.'
+          : 'Student Exam Calculator turned OFF for all student exams.',
+      });
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: err.message || 'Failed to update global calculator switch' });
+    } finally {
+      setTogglingGlobalCalc(false);
     }
   };
 
@@ -271,6 +495,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
     setShowResultImmediately(true);
     setAllowReattempt(true);
     setMaxAttempts('0');
+    setCalculatorEnabled(true);
 
     setSelectedQuestionIds([]);
     setBankSearch('');
@@ -308,6 +533,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
     setShowResultImmediately(exam.show_result_immediately === 1);
     setAllowReattempt(exam.allow_reattempt !== 0 && exam.allow_reattempt !== false);
     setMaxAttempts(String(exam.max_attempts || '0'));
+    setCalculatorEnabled(exam.calculator_enabled !== 0 && exam.calculator_enabled !== false);
 
     resetUploadState();
     resetQuickQState();
@@ -638,21 +864,33 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
       let syncedQuestions: any[] = [];
       let successText = '';
 
+      let vaultFolder: any = null;
+      let vaultFile: any = null;
+
       if (uploadSummary?.mode === 'pdf' && uploadSummary.pdfQuestions?.length) {
         const saveRes = await api.savePyqQuestions({
           questions: uploadSummary.pdfQuestions,
           exam_category: name || undefined,
           source_type: 'official_pyq',
+          original_filename: uploadFile?.name || undefined,
         });
         attachIds = Array.isArray(saveRes.question_ids) ? saveRes.question_ids : [];
         syncedQuestions = Array.isArray(saveRes.questions) ? saveRes.questions : [];
+        vaultFolder = saveRes.vault_folder || null;
+        vaultFile = saveRes.vault_file || null;
         successText = `Success! ${attachIds.length} PDF questions extracted, saved, and attached to this exam.`;
       } else {
         let rowsToUpload = uploadPreview;
-        if (hasGoogleDriveToken()) {
+        if (hasGoogleDriveToken() || hasEmbeddedDiagramsInRows(uploadPreview)) {
           setDriveSyncProgress('Uploading question diagrams to Google Drive...');
-          const driveRes = await resolveDiagramUrlsForBulkRows(uploadPreview, (done, total) => {
-            setDriveSyncProgress(`Uploading diagrams to Google Drive (${done}/${total})...`);
+          const defaultSubName = subjects.find((s) => s.id === subjectId)?.name;
+          const driveRes = await resolveDiagramUrlsForBulkRows(uploadPreview, {
+            examName: name.trim() || undefined,
+            resolveSubjectName: (row) => row.subject_name || row.subject || defaultSubName,
+            autoConnect: true,
+            onProgress: (done, total) => {
+              setDriveSyncProgress(`Uploading diagrams to Google Drive (${done}/${total})...`);
+            },
           });
           rowsToUpload = driveRes.rows;
           setDriveSyncProgress(null);
@@ -660,6 +898,8 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
         const res = await api.bulkUploadQuestions(rowsToUpload, true, {
           exam_id: editingExamId || undefined,
           subject_id: subjectId || undefined,
+          source_exam: name.trim() || undefined,
+          original_filename: uploadFile?.name || undefined,
           attach_existing: true,
         });
         attachIds = Array.from(
@@ -670,14 +910,25 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
         );
         syncedExam = res.exam || null;
         syncedQuestions = Array.isArray(res.questions) ? res.questions : [];
+        vaultFolder = res.vault_folder || null;
+        vaultFile = res.vault_file || null;
         successText = `Success! ${attachIds.length || res.importedCount || 0} questions attached to this exam (${res.validCount || 0} new, ${res.existingMatchCount || 0} linked from bank).`;
       }
 
-      await syncQuestionsAndExamToFirestore({
+      const fbSync = await syncQuestionsAndExamToFirestore({
         exam: syncedExam,
         questions: syncedQuestions,
-        questionIds: attachIds,
+        questionIds: syncedExam?.question_ids || Array.from(new Set([...selectedQuestionIds, ...attachIds])),
       });
+      if (vaultFolder) await syncVaultFolderToFirestore(vaultFolder);
+      if (vaultFile) await syncVaultFileToFirestore(vaultFile);
+      if (fbSync.skippedAuth && syncedExam) {
+        setPendingCloudExamSync({
+          exam: syncedExam,
+          questions: syncedQuestions,
+          questionIds: syncedExam?.question_ids || Array.from(new Set([...selectedQuestionIds, ...attachIds])),
+        });
+      }
 
       const updatedQuestions = await api.getQuestions();
       setBankQuestions(updatedQuestions);
@@ -709,17 +960,20 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
 
     const hasEnQ = !!quickQEn.trim();
     const hasHiQ = !!quickQHi.trim();
+    const hasImgQ = !!quickImageUrl.trim();
 
-    if (!hasEnQ && !hasHiQ) {
-      setModalError('Please fill question statement in English and/or Hindi.');
+    if (!hasEnQ && !hasHiQ && !hasImgQ) {
+      setModalError('Please fill question statement (English/Hindi) or upload a question diagram.');
       return;
     }
 
-    const hasEnOptions = !!(quickOptAEn.trim() && quickOptBEn.trim() && quickOptCEn.trim() && quickOptDEn.trim());
-    const hasHiOptions = !!(quickOptAHi.trim() && quickOptBHi.trim() && quickOptCHi.trim() && quickOptDHi.trim());
+    const hasOptA = Boolean(quickOptAEn.trim() || quickOptAHi.trim() || quickOptAImageUrl.trim());
+    const hasOptB = Boolean(quickOptBEn.trim() || quickOptBHi.trim() || quickOptBImageUrl.trim());
+    const hasOptC = Boolean(quickOptCEn.trim() || quickOptCHi.trim() || quickOptCImageUrl.trim());
+    const hasOptD = Boolean(quickOptDEn.trim() || quickOptDHi.trim() || quickOptDImageUrl.trim());
 
-    if (!hasEnOptions && !hasHiOptions) {
-      setModalError('Please fill all 4 options (A, B, C, D) in English or Hindi (or both).');
+    if (!hasOptA || !hasOptB || !hasOptC || !hasOptD) {
+      setModalError('Please enter text OR upload an image/diagram for all 4 options (A, B, C, D).');
       return;
     }
 
@@ -919,19 +1173,60 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
       results_published: showResultImmediately ? 1 : 0,
       allow_reattempt: allowReattempt ? 1 : 0,
       max_attempts: parseInt(maxAttempts) || 0,
+      calculator_enabled: calculatorEnabled ? 1 : 0,
       question_ids: selectedQuestionIds
     };
 
     setIsSaving(true);
     try {
+      const qMap = new Map<string, Question>();
+      bankQuestions.forEach((q) => qMap.set(q.id, q));
+      const matchedQuestions = selectedQuestionIds
+        .map((id) => qMap.get(id))
+        .filter(Boolean) as Question[];
+
+      let savedExam: any;
       if (isEditing && editingExamId) {
-        const updatedExam = await api.updateExam(editingExamId, payload);
-        await syncExamToFirestore(updatedExam, selectedQuestionIds);
-        setStatusMessage({ type: 'success', text: `Exam "${payload.name}" updated & synced to Firebase.` });
+        savedExam = await api.updateExam(editingExamId, payload);
       } else {
-        const createdExam = await api.createExam(payload);
-        await syncExamToFirestore(createdExam, selectedQuestionIds);
-        setStatusMessage({ type: 'success', text: `Exam "${payload.name}" created, published & synced to Firebase.` });
+        savedExam = await api.createExam(payload);
+      }
+
+      const fbSync = await syncQuestionsAndExamToFirestore({
+        exam: savedExam,
+        questions: matchedQuestions,
+        questionIds: selectedQuestionIds,
+        subjects,
+      });
+
+      if (fbSync.synced) {
+        setPendingCloudExamSync(null);
+        setStatusMessage({
+          type: 'success',
+          text: isEditing
+            ? `Exam "${payload.name}" updated & synced to Firebase Cloud (${fbSync.questionCount} questions backed up).`
+            : `Exam "${payload.name}" created, published & synced to Firebase Cloud (${fbSync.questionCount} questions backed up).`,
+        });
+      } else if (fbSync.skippedAuth) {
+        setPendingCloudExamSync({
+          exam: savedExam,
+          questions: matchedQuestions,
+          questionIds: selectedQuestionIds,
+        });
+        setStatusMessage({
+          type: 'success',
+          text: `Exam "${payload.name}" saved locally. Connect Google Admin below to push it to Firebase Cloud so it persists across refreshes.`,
+        });
+      } else {
+        setPendingCloudExamSync({
+          exam: savedExam,
+          questions: matchedQuestions,
+          questionIds: selectedQuestionIds,
+        });
+        setStatusMessage({
+          type: 'error',
+          text: `Exam "${payload.name}" saved locally, but Firebase Cloud sync reported: ${fbSync.error || 'Sync failed'}`,
+        });
       }
       setShowModal(false);
       loadInitialData();
@@ -939,6 +1234,51 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
       setModalError(err.message || 'Failed to save exam');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleConnectGoogleAndSyncPending = async () => {
+    setSyncingCloudAuth(true);
+    try {
+      await loginWithGoogle('admin');
+      await hydrateLocalDbFromFirestore({ force: true }).catch(() => null);
+      const fullRes = await syncAllLocalDataToFirestore();
+      if (fullRes.synced) {
+        setPendingCloudExamSync(null);
+        setStatusMessage({
+          type: 'success',
+          text: `Google Admin verified & ${fullRes.totalDocs} local records backed up permanently to Cloud Firestore!`,
+        });
+        await loadInitialData();
+        return;
+      }
+      if (pendingCloudExamSync) {
+        const fbSync = await syncQuestionsAndExamToFirestore({
+          exam: pendingCloudExamSync.exam,
+          questions: pendingCloudExamSync.questions,
+          questionIds: pendingCloudExamSync.questionIds,
+          subjects,
+        });
+        if (fbSync.synced) {
+          setPendingCloudExamSync(null);
+          setStatusMessage({
+            type: 'success',
+            text: `Google Admin verified & "${pendingCloudExamSync.exam.name}" synced to Firebase Cloud!`,
+          });
+          return;
+        }
+        setStatusMessage({
+          type: 'error',
+          text: fbSync.error || fullRes.error || 'Could not push exam to Cloud Firestore.',
+        });
+      }
+    } catch (err: any) {
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || 'Google Admin sign-in cancelled or failed.',
+      });
+    } finally {
+      setSyncingCloudAuth(false);
     }
   };
 
@@ -991,6 +1331,17 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
         count: exam.total_questions || 10,
         subject_id: exam.subject_id || undefined
       });
+      try {
+        const details = await api.getExamById(exam.id);
+        await syncQuestionsAndExamToFirestore({
+          exam: details,
+          questions: details?.questions || [],
+          questionIds: Array.isArray(res?.question_ids) ? res.question_ids : undefined,
+          subjects,
+        });
+      } catch {
+        // non-blocking cloud sync
+      }
       setStatusMessage({ type: 'success', text: res.message || `Questions auto-assigned to "${exam.name}".` });
       loadInitialData();
     } catch (err: any) {
@@ -1049,29 +1400,32 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
   return (
     <div className="p-3.5 sm:p-6 lg:p-8 space-y-5 sm:space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight flex items-center space-x-2">
-            <BookOpen className="w-5 h-5 sm:w-6 sm:h-6 text-indigo-600 shrink-0" />
-            <span>Exam Management</span>
+          <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-blue-700 block">
+            CBT Paper Controller
+          </span>
+          <h1 className="font-display text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight mt-0.5">
+            Exam Management
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Create full mock examinations, choose subjects, upload questions, and set negative marking rules.
+            Create full mock examinations, assign subjects, upload questions, and set negative marking rules.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 w-full sm:w-auto">
           <button
             onClick={() => openManualBuilder()}
-            className="min-h-[42px] w-full sm:w-auto justify-center px-4 sm:px-5 py-2.5 bg-gradient-to-r from-indigo-600 via-indigo-700 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white text-xs font-black rounded-xl shadow-md hover:shadow-lg flex items-center space-x-2 transition cursor-pointer transform active:scale-98 text-center"
+            className="min-h-[44px] justify-center px-3.5 sm:px-5 py-2.5 bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-2 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
-            <span>Advanced Manual Exam Builder (Add Questions One by One)</span>
+            <span className="sm:hidden">Manual Builder</span>
+            <span className="hidden sm:inline">Manual Question &amp; Exam Builder</span>
           </button>
 
           <button
             onClick={openCreateModal}
-            className="min-h-[42px] w-full sm:w-auto justify-center px-4 py-2.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-xl shadow-2xs flex items-center space-x-1.5 transition cursor-pointer"
+            className="min-h-[44px] justify-center px-3.5 sm:px-4 py-2.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-xl shadow-2xs flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4 text-slate-500 shrink-0" />
             <span>Standard Wizard</span>
@@ -1082,13 +1436,13 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
       {/* Operation Status Banner */}
       {statusMessage && (
         <div
-          className={`p-3.5 rounded-xl border flex items-center justify-between text-xs font-bold transition-all ${
+          className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs font-bold transition-all ${
             statusMessage.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
               : 'bg-rose-50 border-rose-200 text-rose-800'
           }`}
         >
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center space-x-2 min-w-0">
             {statusMessage.type === 'success' ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             ) : (
@@ -1096,15 +1450,81 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
             )}
             <span>{statusMessage.text}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setStatusMessage(null)}
-            className="p-1 hover:bg-black/5 rounded-lg text-slate-600 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {pendingCloudExamSync && (
+              <button
+                type="button"
+                disabled={syncingCloudAuth}
+                onClick={handleConnectGoogleAndSyncPending}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold transition cursor-pointer disabled:opacity-50"
+              >
+                {syncingCloudAuth ? 'Connecting...' : 'Connect Google & Sync Cloud'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setStatusMessage(null)}
+              className="p-1 hover:bg-black/5 rounded-lg text-slate-600 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
+
+      {/* Global Calculator Master Control Bar */}
+      <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+        <div className="flex items-start sm:items-center gap-3 min-w-0">
+          <div
+            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+              globalCalculatorEnabled
+                ? 'bg-blue-50 border-blue-200 text-blue-700'
+                : 'bg-slate-100 border-slate-200 text-slate-500'
+            }`}
+          >
+            <CalculatorIcon className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2">
+              <span className="text-xs font-extrabold text-slate-900">
+                Student Exam Calculator (Math &amp; Reasoning)
+              </span>
+              <span
+                className={`text-[11px] font-bold uppercase tracking-wider ${
+                  globalCalculatorEnabled ? 'text-emerald-700' : 'text-rose-700'
+                }`}
+              >
+                · {globalCalculatorEnabled ? 'Master ON' : 'Master OFF'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 leading-snug">
+              {globalCalculatorEnabled
+                ? 'Calculator is enabled globally. You can still turn it ON/OFF individually per exam below.'
+                : 'Master switch is OFF. Students will not see the calculator on any exam until turned ON.'}
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          disabled={togglingGlobalCalc}
+          onClick={handleToggleGlobalCalculator}
+          className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold border transition cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 ${
+            globalCalculatorEnabled
+              ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
+              : 'bg-slate-900 hover:bg-slate-800 text-white border-slate-900'
+          }`}
+        >
+          <CalculatorIcon className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            {togglingGlobalCalc
+              ? 'Updating...'
+              : globalCalculatorEnabled
+              ? 'Global Calc: ON (Turn OFF)'
+              : 'Global Calc: OFF (Turn ON)'}
+          </span>
+        </button>
+      </div>
 
       {/* Exams Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -1133,33 +1553,60 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
             return (
               <div
                 key={exam.id}
-                className="bg-white rounded-2xl border border-slate-200 hover:border-indigo-300 shadow-2xs hover:shadow-md transition flex flex-col justify-between overflow-hidden"
+                className="bg-white rounded-2xl border border-slate-200 hover:border-blue-300 shadow-2xs hover:shadow-md transition flex flex-col justify-between overflow-hidden"
               >
-                <div className="p-4 sm:p-6">
-                  <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-2.5">
                       <span
-                        className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                        className={`text-[11px] font-bold uppercase tracking-wider ${
                           exam.status === 'live'
-                            ? 'bg-emerald-100 text-emerald-800'
+                            ? 'text-emerald-700'
                             : exam.status === 'scheduled'
-                            ? 'bg-blue-100 text-blue-800'
+                            ? 'text-blue-700'
                             : exam.status === 'completed'
-                            ? 'bg-purple-100 text-purple-800'
-                            : 'bg-slate-100 text-slate-700'
+                            ? 'text-slate-700'
+                            : 'text-slate-500'
                         }`}
                       >
                         {exam.status}
                       </span>
 
+                      <span className="text-[11px] font-semibold text-slate-500 truncate">
+                        {exam.subject_name || 'Multi-Subject Mock'}
+                      </span>
+                    </div>
+
+                    <h3 className="font-display font-bold text-base sm:text-lg text-slate-900 leading-snug">
+                      {exam.name}
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1 line-clamp-2">
+                      {exam.description || 'Comprehensive CBT mock test module.'}
+                    </p>
+                  </div>
+
+                  <div className="mt-4 space-y-3">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-3 border-t border-slate-100 text-xs text-slate-600 tabular-nums">
+                      <span className="font-semibold text-slate-900">{exam.duration_minutes}m</span>
+                      <span className="text-slate-300">·</span>
+                      <span className={hasQuestions ? 'font-bold text-slate-900' : 'text-amber-600 font-bold'}>
+                        {exam.question_count || 0} Qs
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span>{exam.total_marks} Marks</span>
+                      <span className="text-slate-300">·</span>
+                      <span className="text-rose-600 font-semibold">-{exam.negative_marks} Neg</span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                       <button
                         type="button"
                         disabled={togglingPublishExamId === exam.id}
                         onClick={() => handleToggleExamPublish(exam)}
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition flex items-center space-x-1 cursor-pointer ${
+                        className={`min-h-[38px] px-2 py-1 rounded-lg text-[11px] font-bold border transition flex items-center justify-center space-x-1 cursor-pointer whitespace-nowrap ${
                           exam.results_published !== 0
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                            : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                            : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
                         }`}
                         title={
                           exam.results_published !== 0
@@ -1168,16 +1615,16 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         }
                       >
                         {togglingPublishExamId === exam.id ? (
-                          <div className="w-2.5 h-2.5 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
+                          <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
                         ) : exam.results_published !== 0 ? (
                           <>
-                            <Eye className="w-3 h-3 text-emerald-600" />
-                            <span>Scores Visible</span>
+                            <Eye className="w-3 h-3 text-emerald-600 shrink-0" />
+                            <span>Scores On</span>
                           </>
                         ) : (
                           <>
-                            <Lock className="w-3 h-3 text-amber-600" />
-                            <span>Scores Withheld</span>
+                            <Lock className="w-3 h-3 text-amber-600 shrink-0" />
+                            <span>Scores Off</span>
                           </>
                         )}
                       </button>
@@ -1186,10 +1633,10 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         type="button"
                         disabled={togglingAdmitCardExamId === exam.id}
                         onClick={() => handleToggleExamAdmitCard(exam)}
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition flex items-center space-x-1 cursor-pointer ${
+                        className={`min-h-[38px] px-2 py-1 rounded-lg text-[11px] font-bold border transition flex items-center justify-center space-x-1 cursor-pointer whitespace-nowrap ${
                           exam.admit_card_enabled !== 0
-                            ? 'bg-blue-50 text-blue-800 border-blue-300 hover:bg-blue-100'
-                            : 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
+                            ? 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100'
+                            : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
                         }`}
                         title={
                           exam.admit_card_enabled !== 0
@@ -1198,16 +1645,16 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         }
                       >
                         {togglingAdmitCardExamId === exam.id ? (
-                          <div className="w-2.5 h-2.5 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
+                          <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
                         ) : exam.admit_card_enabled !== 0 ? (
                           <>
-                            <Ticket className="w-3 h-3 text-blue-600" />
-                            <span>Card Released</span>
+                            <Ticket className="w-3 h-3 text-blue-600 shrink-0" />
+                            <span>Cards On</span>
                           </>
                         ) : (
                           <>
-                            <Lock className="w-3 h-3 text-rose-600" />
-                            <span>Card Withheld</span>
+                            <Lock className="w-3 h-3 text-rose-600 shrink-0" />
+                            <span>Cards Off</span>
                           </>
                         )}
                       </button>
@@ -1216,10 +1663,10 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         type="button"
                         disabled={togglingReattemptExamId === exam.id}
                         onClick={() => handleToggleExamReattempt(exam)}
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition flex items-center space-x-1 cursor-pointer ${
+                        className={`min-h-[38px] px-2 py-1 rounded-lg text-[11px] font-bold border transition flex items-center justify-center space-x-1 cursor-pointer whitespace-nowrap ${
                           exam.allow_reattempt !== 0 && exam.allow_reattempt !== false
-                            ? 'bg-purple-50 text-purple-800 border-purple-300 hover:bg-purple-100'
-                            : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
+                            ? 'bg-slate-100 text-slate-800 border-slate-300 hover:bg-slate-200'
+                            : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
                         }`}
                         title={
                           exam.allow_reattempt !== 0 && exam.allow_reattempt !== false
@@ -1228,54 +1675,127 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         }
                       >
                         {togglingReattemptExamId === exam.id ? (
-                          <div className="w-2.5 h-2.5 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
+                          <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
                         ) : exam.allow_reattempt !== 0 && exam.allow_reattempt !== false ? (
                           <>
-                            <RotateCcw className="w-3 h-3 text-purple-600" />
-                            <span>Re-attempt Allowed</span>
+                            <RotateCcw className="w-3 h-3 text-blue-600 shrink-0" />
+                            <span>Retake On</span>
                           </>
                         ) : (
                           <>
-                            <Lock className="w-3 h-3 text-slate-500" />
-                            <span>1 Attempt Only</span>
+                            <Lock className="w-3 h-3 text-slate-500 shrink-0" />
+                            <span>1 Attempt</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={togglingCalculatorExamId === exam.id}
+                        onClick={() => handleToggleExamCalculator(exam)}
+                        className={`min-h-[38px] px-2 py-1 rounded-lg text-[11px] font-bold border transition flex items-center justify-center space-x-1 cursor-pointer whitespace-nowrap ${
+                          !globalCalculatorEnabled
+                            ? 'bg-slate-100 text-slate-400 border-slate-200 hover:bg-slate-200'
+                            : exam.calculator_enabled !== 0 && exam.calculator_enabled !== false
+                            ? 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100'
+                            : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                        }`}
+                        title={
+                          !globalCalculatorEnabled
+                            ? 'Global Calculator is OFF above (exam setting saved separately)'
+                            : exam.calculator_enabled !== 0 && exam.calculator_enabled !== false
+                            ? 'Calculator ON for Math/Reasoning in this exam. Click to turn OFF.'
+                            : 'Calculator OFF for this exam. Click to turn ON.'
+                        }
+                      >
+                        {togglingCalculatorExamId === exam.id ? (
+                          <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
+                        ) : exam.calculator_enabled !== 0 && exam.calculator_enabled !== false ? (
+                          <>
+                            <CalculatorIcon className={`w-3 h-3 shrink-0 ${globalCalculatorEnabled ? 'text-blue-600' : 'text-slate-400'}`} />
+                            <span>{globalCalculatorEnabled ? 'Calc On' : 'Calc (Off)'}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Lock className="w-3 h-3 text-rose-600 shrink-0" />
+                            <span>Calc Off</span>
                           </>
                         )}
                       </button>
                     </div>
 
-                    <span className="text-xs font-bold px-2.5 py-0.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200/60">
-                      {exam.subject_name || 'Multi-Subject Mock'}
-                    </span>
-                  </div>
+                    <div className="grid grid-cols-3 gap-1.5 mt-1.5">
+                      <button
+                        type="button"
+                        disabled={togglingAccessExamId === exam.id}
+                        onClick={() => handleToggleExamVisibility(exam)}
+                        className={`min-h-[36px] px-2 py-1 rounded-lg text-[11px] font-bold border transition flex items-center justify-center space-x-1 cursor-pointer whitespace-nowrap ${
+                          exam.is_active !== 0 && exam.is_active !== false
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                            : 'bg-slate-200 text-slate-700 border-slate-300 hover:bg-slate-300'
+                        }`}
+                        title={
+                          exam.is_active !== 0 && exam.is_active !== false
+                            ? 'Visible on Student Panel. Click to Hide.'
+                            : 'Hidden from Student Panel. Click to Show.'
+                        }
+                      >
+                        {exam.is_active !== 0 && exam.is_active !== false ? (
+                          <>
+                            <Eye className="w-3 h-3 text-emerald-600 shrink-0" />
+                            <span>Visible</span>
+                          </>
+                        ) : (
+                          <>
+                            <EyeOff className="w-3 h-3 text-slate-600 shrink-0" />
+                            <span>Hidden</span>
+                          </>
+                        )}
+                      </button>
 
-                  <h3 className="font-extrabold text-base text-slate-900 leading-snug mt-2">
-                    {exam.name}
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-1 line-clamp-2">
-                    {exam.description || 'Comprehensive CBT mock test module.'}
-                  </p>
+                      <button
+                        type="button"
+                        disabled={togglingAccessExamId === exam.id}
+                        onClick={() => handleToggleExamLock(exam)}
+                        className={`min-h-[36px] px-2 py-1 rounded-lg text-[11px] font-bold border transition flex items-center justify-center space-x-1 cursor-pointer whitespace-nowrap ${
+                          exam.is_locked === 1 || exam.is_locked === true
+                            ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                        title={
+                          exam.is_locked === 1 || exam.is_locked === true
+                            ? 'Locked: students see it but cannot start. Click to Unlock.'
+                            : 'Unlocked: students can start this exam. Click to Lock.'
+                        }
+                      >
+                        {exam.is_locked === 1 || exam.is_locked === true ? (
+                          <>
+                            <Lock className="w-3 h-3 text-rose-600 shrink-0" />
+                            <span>Locked</span>
+                          </>
+                        ) : (
+                          <>
+                            <Unlock className="w-3 h-3 text-slate-500 shrink-0" />
+                            <span>Unlocked</span>
+                          </>
+                        )}
+                      </button>
 
-                  <div className="grid grid-cols-2 gap-2.5 mt-4 pt-4 border-t border-slate-100 text-xs">
-                    <div className="flex items-center space-x-1.5 text-slate-700 bg-slate-50 p-2 rounded-lg">
-                      <Clock className="w-3.5 h-3.5 text-blue-600" />
-                      <span>{exam.duration_minutes} Mins</span>
-                    </div>
-
-                    <div className="flex items-center space-x-1.5 text-slate-700 bg-slate-50 p-2 rounded-lg">
-                      <HelpCircle className="w-3.5 h-3.5 text-indigo-600" />
-                      <span className={hasQuestions ? 'font-bold text-slate-900' : 'text-amber-600 font-semibold'}>
-                        {exam.question_count || 0} Questions
-                      </span>
-                    </div>
-
-                    <div className="flex items-center space-x-1.5 text-slate-700 bg-slate-50 p-2 rounded-lg">
-                      <Award className="w-3.5 h-3.5 text-amber-600" />
-                      <span>{exam.total_marks} Marks</span>
-                    </div>
-
-                    <div className="flex items-center space-x-1.5 text-slate-700 bg-slate-50 p-2 rounded-lg">
-                      <AlertTriangle className="w-3.5 h-3.5 text-rose-500" />
-                      <span>-{exam.negative_marks} Neg</span>
+                      <button
+                        type="button"
+                        onClick={() => openScheduleModal(exam)}
+                        className={`min-h-[36px] px-2 py-1 rounded-lg text-[11px] font-bold border transition flex items-center justify-center space-x-1 cursor-pointer whitespace-nowrap ${
+                          exam.status === 'scheduled'
+                            ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                        title="Schedule exact date and time for this exam to open"
+                      >
+                        <CalendarClock
+                          className={`w-3 h-3 shrink-0 ${exam.status === 'scheduled' ? 'text-amber-600' : 'text-slate-500'}`}
+                        />
+                        <span>{exam.status === 'scheduled' ? 'Scheduled' : 'Schedule'}</span>
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1284,18 +1804,18 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       onClick={() => openManualBuilder(exam)}
-                      className="px-2.5 py-1.5 bg-gradient-to-r from-purple-50 to-indigo-50 border border-purple-200 hover:bg-purple-100 text-purple-800 text-xs font-bold rounded-lg flex items-center space-x-1.5 transition shadow-2xs cursor-pointer"
+                      className="min-h-[40px] px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg flex items-center space-x-1.5 transition shadow-2xs cursor-pointer whitespace-nowrap"
                       title="Open in Advanced Continuous Question Builder"
                     >
-                      <Sparkles className="w-3.5 h-3.5 text-purple-600" />
-                      <span>Question Builder ({exam.question_count || 0})</span>
+                      <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                      <span className="tabular-nums">Builder ({exam.question_count || 0})</span>
                     </button>
 
                     <button
                       onClick={() => openEditModal(exam)}
-                      className="px-2.5 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold rounded-lg flex items-center space-x-1 transition shadow-2xs cursor-pointer"
+                      className="min-h-[40px] px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold rounded-lg flex items-center space-x-1 transition shadow-2xs cursor-pointer whitespace-nowrap"
                     >
-                      <ListPlus className="w-3.5 h-3.5 text-slate-500" />
+                      <ListPlus className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                       <span>Wizard</span>
                     </button>
 
@@ -1304,41 +1824,41 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         type="button"
                         disabled={autoAssigningId === exam.id}
                         onClick={() => handleAutoAssignQuestions(exam)}
-                        className="px-2.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold rounded-lg flex items-center space-x-1 transition shadow-2xs cursor-pointer"
+                        className="min-h-[40px] px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold rounded-lg flex items-center space-x-1 transition shadow-2xs cursor-pointer whitespace-nowrap"
                         title="Quickly fill this exam with questions from the question bank"
                       >
-                        <Sparkles className="w-3.5 h-3.5" />
-                        <span>{autoAssigningId === exam.id ? 'Assigning...' : 'Auto-Assign Qs'}</span>
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                        <span>{autoAssigningId === exam.id ? 'Assigning...' : 'Auto-Assign'}</span>
                       </button>
                     )}
 
                     {onBulkUploadExam && (
                       <button
                         onClick={() => onBulkUploadExam(exam.id)}
-                        className="px-2.5 py-1.5 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 text-indigo-700 text-xs font-bold rounded-lg flex items-center space-x-1 transition cursor-pointer"
+                        className="min-h-[40px] px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold rounded-lg flex items-center space-x-1 transition cursor-pointer whitespace-nowrap"
                         title="Bulk Upload Questions for this Exam & Subject"
                       >
-                        <Upload className="w-3.5 h-3.5 text-indigo-600" />
-                        <span>Bulk Upload</span>
+                        <Upload className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <span>Bulk</span>
                       </button>
                     )}
 
                     {onMonitorExam && (
                       <button
                         onClick={() => onMonitorExam(exam.id)}
-                        className="px-2.5 py-1.5 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-700 text-xs font-bold rounded-lg flex items-center space-x-1 transition cursor-pointer"
+                        className="min-h-[40px] px-3 py-1.5 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-700 text-xs font-bold rounded-lg flex items-center space-x-1 transition cursor-pointer whitespace-nowrap"
                         title="Monitor Live Exam Attempts"
                       >
-                        <Play className="w-3.5 h-3.5 text-emerald-600" />
+                        <Play className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                         <span>Monitor</span>
                       </button>
                     )}
                   </div>
 
-                  <div className="flex items-center space-x-1">
+                  <div className="flex items-center space-x-1 ml-auto">
                     <button
                       onClick={() => openEditModal(exam)}
-                      className="p-1.5 text-slate-500 hover:text-blue-600 rounded-lg hover:bg-blue-50 transition cursor-pointer"
+                      className="p-2 min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-500 hover:text-blue-600 rounded-lg hover:bg-blue-50 transition cursor-pointer"
                       title="Edit Exam & Questions"
                     >
                       <Edit2 className="w-4 h-4" />
@@ -1346,7 +1866,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
 
                     <button
                       onClick={() => handleDeleteExam(exam)}
-                      className="p-1.5 text-slate-500 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition cursor-pointer"
+                      className="p-2 min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-500 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition cursor-pointer"
                       title="Delete Exam"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -1362,7 +1882,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
       {/* CREATE / EDIT EXAM WIZARD MODAL */}
       {showModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-4xl w-full border border-slate-200 shadow-2xl flex flex-col max-h-[92vh] overflow-hidden">
+          <div className="bg-white rounded-2xl max-w-4xl w-full border border-slate-200 shadow-2xl flex flex-col max-h-[92dvh] overflow-hidden">
             <div className="p-4 sm:p-5 border-b border-slate-200 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
                 <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center font-black text-sm shrink-0">
@@ -1380,7 +1900,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
 
               <button
                 onClick={() => setShowModal(false)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition cursor-pointer"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition cursor-pointer shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1392,15 +1912,13 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   setModalError(null);
                   setCurrentStep('settings');
                 }}
-                className={`min-h-[44px] shrink-0 whitespace-nowrap min-w-[130px] flex-1 py-2.5 px-3 rounded-lg flex items-center justify-center space-x-2 transition cursor-pointer ${
+                className={`min-h-[44px] shrink-0 whitespace-nowrap min-w-[125px] flex-1 py-2.5 px-3 rounded-lg flex items-center justify-center space-x-1.5 transition cursor-pointer ${
                   currentStep === 'settings'
-                    ? 'bg-white text-indigo-700 shadow-xs'
+                    ? 'bg-white text-blue-700 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900 active:bg-slate-200/60'
                 }`}
               >
-                <span className="w-5 h-5 rounded-full bg-slate-200 text-slate-800 flex items-center justify-center text-[11px] shrink-0">
-                  1
-                </span>
+                <span className="font-mono text-[11px] opacity-70">1.</span>
                 <span>Exam Details</span>
               </button>
 
@@ -1409,19 +1927,14 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   setModalError(null);
                   setCurrentStep('questions');
                 }}
-                className={`min-h-[44px] shrink-0 whitespace-nowrap min-w-[150px] flex-1 py-2.5 px-3 rounded-lg flex items-center justify-center space-x-2 transition cursor-pointer ${
+                className={`min-h-[44px] shrink-0 whitespace-nowrap min-w-[140px] flex-1 py-2.5 px-3 rounded-lg flex items-center justify-center space-x-1.5 transition cursor-pointer tabular-nums ${
                   currentStep === 'questions'
-                    ? 'bg-white text-indigo-700 shadow-xs'
+                    ? 'bg-white text-blue-700 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900 active:bg-slate-200/60'
                 }`}
               >
-                <span className="w-5 h-5 rounded-full bg-indigo-100 text-indigo-800 flex items-center justify-center text-[11px] shrink-0">
-                  2
-                </span>
-                <span>Questions</span>
-                <span className="px-1.5 py-0.2 rounded-full bg-indigo-600 text-white text-[10px] font-black shrink-0">
-                  {selectedQuestionIds.length}
-                </span>
+                <span className="font-mono text-[11px] opacity-70">2.</span>
+                <span>Questions ({selectedQuestionIds.length})</span>
               </button>
 
               <button
@@ -1429,16 +1942,14 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   setModalError(null);
                   setCurrentStep('review');
                 }}
-                className={`min-h-[44px] shrink-0 whitespace-nowrap min-w-[130px] flex-1 py-2.5 px-3 rounded-lg flex items-center justify-center space-x-2 transition cursor-pointer ${
+                className={`min-h-[44px] shrink-0 whitespace-nowrap min-w-[125px] flex-1 py-2.5 px-3 rounded-lg flex items-center justify-center space-x-1.5 transition cursor-pointer ${
                   currentStep === 'review'
-                    ? 'bg-white text-indigo-700 shadow-xs'
+                    ? 'bg-white text-blue-700 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900 active:bg-slate-200/60'
                 }`}
               >
-                <span className="w-5 h-5 rounded-full bg-slate-200 text-slate-800 flex items-center justify-center text-[11px] shrink-0">
-                  3
-                </span>
-                <span>Review & Finalize</span>
+                <span className="font-mono text-[11px] opacity-70">3.</span>
+                <span>Review &amp; Save</span>
               </button>
             </div>
 
@@ -1468,7 +1979,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         value={name}
                         onChange={(e) => setName(e.target.value)}
                         placeholder="e.g. CBT All-India General Mock Test 2026"
-                        className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                        className="w-full min-h-[44px] px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                       />
                     </div>
 
@@ -1481,13 +1992,13 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         value={description}
                         onChange={(e) => setDescription(e.target.value)}
                         placeholder="Brief overview of the examination topics, target competitive exam, or rules..."
-                        className="w-full px-3.5 py-2 border border-slate-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                        className="w-full px-3.5 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                       />
                     </div>
                   </div>
 
                   <div className="bg-indigo-50/60 p-4 rounded-2xl border border-indigo-200 space-y-3">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <label className="font-extrabold text-indigo-950 text-xs flex items-center space-x-1.5">
                         <Layers className="w-4 h-4 text-indigo-600" />
                         <span>Choose Exam Subject Discipline *</span>
@@ -1499,7 +2010,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                           setNewSubjectError(null);
                           setShowNewSubjectModal(true);
                         }}
-                        className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 bg-white px-2.5 py-1 rounded-lg border border-indigo-300 flex items-center space-x-1 shadow-2xs cursor-pointer"
+                        className="min-h-[36px] text-[11px] font-bold text-indigo-700 hover:text-indigo-900 bg-white px-2.5 py-1 rounded-lg border border-indigo-300 flex items-center space-x-1 shadow-2xs cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         <span>Add New Subject</span>
@@ -1514,7 +2025,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                             setSubjectId(e.target.value);
                             setQuickSubjectId(e.target.value);
                           }}
-                          className="w-full px-3 py-2 border border-indigo-300 rounded-xl bg-white text-xs font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                          className="w-full min-h-[44px] px-3 py-2 border border-indigo-300 rounded-xl bg-white text-sm sm:text-xs font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500"
                         >
                           <option value="">Multi-Subject / Full Comprehensive Mock</option>
                           {subjects.map((sub) => (
@@ -1537,7 +2048,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                               setSubjectId(s.id);
                               setQuickSubjectId(s.id);
                             }}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                            className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
                               subjectId === s.id
                                 ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
                                 : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -1561,7 +2072,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         required
                         value={duration}
                         onChange={(e) => setDuration(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white text-xs font-bold"
+                        className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl bg-white text-sm sm:text-xs font-bold"
                       />
                     </div>
 
@@ -1575,7 +2086,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         required
                         value={totalQuestions}
                         onChange={(e) => setTotalQuestions(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white text-xs font-bold"
+                        className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl bg-white text-sm sm:text-xs font-bold"
                       />
                       <span className="text-[10px] text-slate-400">Auto-syncs with questions</span>
                     </div>
@@ -1591,7 +2102,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         required
                         value={totalMarks}
                         onChange={(e) => setTotalMarks(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white text-xs font-bold"
+                        className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl bg-white text-sm sm:text-xs font-bold"
                       />
                     </div>
 
@@ -1606,7 +2117,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         required
                         value={negativeMarks}
                         onChange={(e) => setNegativeMarks(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white text-xs font-bold text-rose-600"
+                        className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl bg-white text-sm sm:text-xs font-bold text-rose-600"
                       />
                       <span className="text-[10px] text-slate-400">e.g. 0.25 for 1/4th</span>
                     </div>
@@ -1618,7 +2129,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                       <select
                         value={status}
                         onChange={(e) => setStatus(e.target.value as 'draft' | 'scheduled' | 'live' | 'completed')}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white text-xs font-bold"
+                        className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl bg-white text-sm sm:text-xs font-bold"
                       >
                         <option value="live">Live (Active - Students Can Attempt)</option>
                         <option value="scheduled">Scheduled (Future Test)</option>
@@ -1633,7 +2144,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         type="datetime-local"
                         value={startDatetime}
                         onChange={(e) => setStartDatetime(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white"
+                        className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white"
                       />
                     </div>
 
@@ -1643,7 +2154,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         type="datetime-local"
                         value={endDatetime}
                         onChange={(e) => setEndDatetime(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white"
+                        className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white"
                       />
                     </div>
                   </div>
@@ -1773,6 +2284,60 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                       </div>
                     )}
                   </div>
+
+                  <div className="space-y-2 pt-2 border-t border-slate-100">
+                    <div>
+                      <span className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
+                        <CalculatorIcon className="w-4 h-4 text-blue-600" />
+                        <span>Exam Calculator (Math &amp; Reasoning)</span>
+                      </span>
+                      <span className="text-[11px] text-slate-500 block mt-0.5">
+                        Choose whether students can open the built-in calculator during this exam.
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setCalculatorEnabled(true)}
+                        className={`p-3 rounded-xl border text-left transition flex items-start space-x-2.5 cursor-pointer ${
+                          calculatorEnabled
+                            ? 'bg-blue-50/80 border-blue-400 ring-2 ring-blue-500/20'
+                            : 'bg-white border-slate-200 hover:border-slate-300'
+                        }`}
+                      >
+                        <CalculatorIcon className={`w-4 h-4 mt-0.5 shrink-0 ${calculatorEnabled ? 'text-blue-700 font-bold' : 'text-slate-400'}`} />
+                        <div>
+                          <span className={`text-xs font-bold block ${calculatorEnabled ? 'text-blue-900' : 'text-slate-700'}`}>
+                            Calculator ON (Allowed)
+                          </span>
+                          <span className="text-[10px] text-slate-500 block leading-tight mt-0.5">
+                            Compact calculator appears automatically on Math &amp; Reasoning questions.
+                          </span>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setCalculatorEnabled(false)}
+                        className={`p-3 rounded-xl border text-left transition flex items-start space-x-2.5 cursor-pointer ${
+                          !calculatorEnabled
+                            ? 'bg-rose-50/80 border-rose-400 ring-2 ring-rose-500/20'
+                            : 'bg-white border-slate-200 hover:border-slate-300'
+                        }`}
+                      >
+                        <Lock className={`w-4 h-4 mt-0.5 shrink-0 ${!calculatorEnabled ? 'text-rose-700 font-bold' : 'text-slate-400'}`} />
+                        <div>
+                          <span className={`text-xs font-bold block ${!calculatorEnabled ? 'text-rose-900' : 'text-slate-700'}`}>
+                            Calculator OFF (Strict Mode)
+                          </span>
+                          <span className="text-[10px] text-slate-500 block leading-tight mt-0.5">
+                            Calculator is completely hidden for students taking this test.
+                          </span>
+                        </div>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -1821,35 +2386,32 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
 
                   {questionSourceTab === 'bank' && (
                     <div className="space-y-3">
-                      <div className="bg-gradient-to-r from-indigo-50/80 via-blue-50/50 to-slate-50 p-3 rounded-xl border border-indigo-200">
+                      <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
                         <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                           <div className="flex items-center space-x-2">
-                            <Layers className="w-4 h-4 text-indigo-600" />
-                            <span className="text-xs font-black text-indigo-950">
-                              Exam Question Composition by Subject:
+                            <Layers className="w-4 h-4 text-blue-600 shrink-0" />
+                            <span className="text-xs font-bold text-slate-900">
+                              Exam Question Composition
                             </span>
                           </div>
-                          <span className="text-xs font-extrabold text-indigo-700 bg-white px-2.5 py-0.5 rounded-full border border-indigo-200 shadow-2xs">
-                            {selectedQuestionIds.length} Total Selected ({selectedTotalMarks} Marks)
+                          <span className="text-xs font-bold text-blue-700 tabular-nums">
+                            {selectedQuestionIds.length} Selected · {selectedTotalMarks} Marks
                           </span>
                         </div>
 
                         {selectedSubjectSummary.length === 0 ? (
-                          <div className="text-[11px] text-slate-500 italic">
-                            No questions selected yet. Choose a subject below or use Quick Batch Select to attach questions.
+                          <div className="text-[11px] text-slate-500">
+                            No questions selected yet. Choose a subject below or use Quick Assign to attach questions.
                           </div>
                         ) : (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {selectedSubjectSummary.map((sec) => (
-                              <div
-                                key={sec.id}
-                                className="bg-white border border-indigo-200 rounded-lg px-2.5 py-1 text-xs font-bold flex items-center space-x-2 shadow-2xs"
-                              >
-                                <span className="text-slate-800">{sec.name}:</span>
-                                <span className="bg-indigo-100 text-indigo-800 px-1.5 py-0.2 rounded-full font-mono text-[11px]">
-                                  {sec.count} Qs ({sec.totalMarks}m)
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-700 tabular-nums">
+                            {selectedSubjectSummary.map((sec, idx) => (
+                              <React.Fragment key={sec.id}>
+                                {idx > 0 && <span className="text-slate-300">·</span>}
+                                <span>
+                                  <strong className="text-slate-900">{sec.name}:</strong> {sec.count} Qs ({sec.totalMarks}m)
                                 </span>
-                              </div>
+                              </React.Fragment>
                             ))}
                           </div>
                         )}
@@ -1901,20 +2463,20 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                       <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2.5">
                         <div className="flex flex-wrap items-center gap-2">
                           <div className="relative w-full sm:w-auto flex-1 sm:min-w-[200px] min-w-0">
-                            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3.5 sm:top-3" />
                             <input
                               type="text"
                               value={bankSearch}
                               onChange={(e) => setBankSearch(e.target.value)}
                               placeholder="Search questions by text or code..."
-                              className="w-full pl-8 pr-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white"
+                              className="w-full min-h-[44px] pl-8 pr-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white"
                             />
                           </div>
 
                           <select
                             value={bankDifficultyFilter}
                             onChange={(e) => setBankDifficultyFilter(e.target.value)}
-                            className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white font-medium"
+                            className="min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs bg-white font-medium"
                           >
                             <option value="all">All Difficulties</option>
                             <option value="easy">Easy</option>
@@ -1925,39 +2487,39 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                           <button
                             type="button"
                             onClick={() => handleSelectAllFiltered(filteredBankQuestions.map((q) => q.id))}
-                            className="px-2.5 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs font-bold transition border border-indigo-200 cursor-pointer"
+                            className="min-h-[44px] px-3 py-2 rounded-xl bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-bold transition border border-blue-200 cursor-pointer whitespace-nowrap"
                           >
-                            Select All Filtered ({filteredBankQuestions.length})
+                            Select All ({filteredBankQuestions.length})
                           </button>
 
                           <button
                             type="button"
                             onClick={() => handleDeselectFiltered(filteredBankQuestions.map((q) => q.id))}
-                            className="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-bold transition cursor-pointer"
+                            className="min-h-[44px] px-3 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-bold transition cursor-pointer whitespace-nowrap"
                           >
                             Deselect Filtered
                           </button>
                         </div>
 
                         <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <div className="flex items-center space-x-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="font-bold text-slate-700 text-[11px] flex items-center space-x-1">
-                              <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                              <span>Quick Assign from {bankSubjectFilter === 'all' ? 'All Subjects' : subjects.find((s) => s.id === bankSubjectFilter)?.name || 'Subject'}:</span>
+                              <Sparkles className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                              <span>Quick Assign ({bankSubjectFilter === 'all' ? 'All Subjects' : subjects.find((s) => s.id === bankSubjectFilter)?.name || 'Subject'}):</span>
                             </span>
-                            <div className="flex items-center space-x-1">
+                            <div className="flex items-center space-x-1.5">
                               <input
                                 type="number"
                                 min="1"
                                 max="100"
                                 value={batchSelectCount}
                                 onChange={(e) => setBatchSelectCount(Math.max(1, parseInt(e.target.value) || 1))}
-                                className="w-16 px-2 py-1 border border-slate-300 rounded-lg text-xs font-bold text-center bg-white"
+                                className="w-16 min-h-[40px] px-2 py-1 border border-slate-300 rounded-lg text-sm sm:text-xs font-bold text-center bg-white tabular-nums"
                               />
                               <button
                                 type="button"
                                 onClick={() => handleSelectFirstNOfSubject(bankSubjectFilter, batchSelectCount)}
-                                className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition shadow-2xs cursor-pointer"
+                                className="min-h-[40px] px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition shadow-2xs cursor-pointer whitespace-nowrap"
                               >
                                 + Select First {batchSelectCount}
                               </button>
@@ -1968,7 +2530,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                             <button
                               type="button"
                               onClick={() => handleDeselectSubject(bankSubjectFilter)}
-                              className="text-rose-600 hover:text-rose-800 font-bold text-[11px] cursor-pointer"
+                              className="min-h-[36px] text-rose-600 hover:text-rose-800 font-bold text-xs cursor-pointer whitespace-nowrap"
                             >
                               Clear this Subject
                             </button>
@@ -2024,22 +2586,21 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                                   </div>
 
                                   <p className="text-xs font-semibold text-slate-900 line-clamp-2">
-                                    {q.question_en}
+                                    {q.question_en || q.question_hi || (q.image_url ? '[Diagram Question]' : '')}
                                   </p>
 
                                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 mt-1.5 text-[11px] text-slate-600">
-                                    <span className={q.correct_answer === 'A' ? 'font-bold text-emerald-700' : ''}>
-                                      A: {q.option_a_en}
-                                    </span>
-                                    <span className={q.correct_answer === 'B' ? 'font-bold text-emerald-700' : ''}>
-                                      B: {q.option_b_en}
-                                    </span>
-                                    <span className={q.correct_answer === 'C' ? 'font-bold text-emerald-700' : ''}>
-                                      C: {q.option_c_en}
-                                    </span>
-                                    <span className={q.correct_answer === 'D' ? 'font-bold text-emerald-700' : ''}>
-                                      D: {q.option_d_en}
-                                    </span>
+                                    {(['A', 'B', 'C', 'D'] as const).map((ltr) => {
+                                      const lw = ltr.toLowerCase();
+                                      const optTxt = (q as any)[`option_${lw}_en`] || (q as any)[`option_${lw}_hi`] || '';
+                                      const optImg = (q as any)[`option_${lw}_image_url`];
+                                      return (
+                                        <span key={ltr} className={`flex items-center gap-1 ${q.correct_answer === ltr ? 'font-bold text-emerald-700' : ''}`}>
+                                          <span>{ltr}:</span>
+                                          <span className="truncate">{optTxt || (optImg ? '[Image Option]' : '—')}</span>
+                                        </span>
+                                      );
+                                    })}
                                   </div>
                                 </div>
                               </div>
@@ -2067,20 +2628,20 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                             <button
                               type="button"
                               onClick={() => onBulkUploadExam(editingExamId)}
-                              className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-indigo-600 text-white hover:from-purple-700 hover:to-indigo-700 text-xs font-black flex items-center space-x-1.5 shadow-2xs cursor-pointer"
+                              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold flex items-center space-x-1.5 shadow-2xs cursor-pointer whitespace-nowrap"
                             >
-                              <Sparkles className="w-3.5 h-3.5 text-purple-200" />
-                              <span>Launch AI Auto-Organizer for this Exam</span>
+                              <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                              <span>Open Intake Organizer</span>
                             </button>
                           )}
 
                           <button
                             type="button"
                             onClick={downloadSampleTemplate}
-                            className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold flex items-center space-x-1.5 shadow-2xs cursor-pointer"
+                            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold flex items-center space-x-1.5 shadow-2xs cursor-pointer whitespace-nowrap"
                           >
-                            <Download className="w-3.5 h-3.5 text-indigo-600" />
-                            <span>Download Sample CSV Template</span>
+                            <Download className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                            <span>Sample CSV Template</span>
                           </button>
                         </div>
                       </div>
@@ -2145,29 +2706,136 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                       )}
 
                       {uploadPreview && uploadPreview.length > 0 && uploadSummary && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-                          <span className="text-xs font-bold text-slate-700">
-                            {driveSyncProgress
-                              ? driveSyncProgress
-                              : uploadSummary.mode === 'pdf'
-                              ? `Extracted ${uploadSummary.validCount} PDF questions ready to save & attach`
-                              : `Ready to attach: ${uploadSummary.validCount} new + ${uploadSummary.existingMatchCount} existing bank questions (of ${uploadSummary.totalRows} rows)`}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={uploadImporting}
-                            onClick={handleCommitUploadToExam}
-                            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold flex items-center space-x-1.5 shadow-xs transition cursor-pointer"
-                          >
-                            {uploadImporting ? (
-                              <span>{driveSyncProgress ? 'Uploading Diagrams...' : 'Importing...'}</span>
-                            ) : (
-                              <>
-                                <Check className="w-4 h-4" />
-                                <span>Upload & Attach to This Exam</span>
-                              </>
-                            )}
-                          </button>
+                        <div className="space-y-3 pt-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-bold text-slate-700">
+                                {driveSyncProgress
+                                  ? driveSyncProgress
+                                  : uploadSummary.mode === 'pdf'
+                                  ? `Extracted ${uploadSummary.validCount} PDF questions ready to save & attach`
+                                  : `Ready to attach: ${uploadSummary.validCount} new + ${uploadSummary.existingMatchCount} existing bank questions (of ${uploadSummary.totalRows} rows)`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setShowUploadPreviewList((v) => !v)}
+                                className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-[11px] font-bold text-indigo-700 flex items-center gap-1 cursor-pointer"
+                              >
+                                <ImageIcon className="w-3.5 h-3.5" />
+                                <span>{showUploadPreviewList ? 'Hide Q & Option Images Editor' : 'Attach Q / Option A–D Images'}</span>
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={uploadImporting}
+                              onClick={handleCommitUploadToExam}
+                              className="min-h-[44px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold flex items-center space-x-1.5 shadow-xs transition cursor-pointer whitespace-nowrap"
+                            >
+                              {uploadImporting ? (
+                                <span>{driveSyncProgress ? 'Uploading Diagrams...' : 'Importing...'}</span>
+                              ) : (
+                                <>
+                                  <Check className="w-4 h-4 shrink-0" />
+                                  <span>Upload &amp; Attach to Exam</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+
+                          {showUploadPreviewList && (
+                            <div className="bg-white rounded-xl border border-slate-200 divide-y divide-slate-100 max-h-96 overflow-y-auto">
+                              {uploadPreview.map((row, rIdx) => {
+                                const isOpen = uploadPreviewOpenIdx === rIdx;
+                                const optImgCount = [
+                                  row.option_a_image_url,
+                                  row.option_b_image_url,
+                                  row.option_c_image_url,
+                                  row.option_d_image_url,
+                                ].filter(Boolean).length;
+                                const updateUploadRowField = (field: string, value: string) => {
+                                  setUploadPreview((prev) =>
+                                    prev ? prev.map((r, i) => (i === rIdx ? { ...r, [field]: value } : r)) : prev
+                                  );
+                                  if (uploadSummary.mode === 'pdf' && uploadSummary.pdfQuestions) {
+                                    setUploadSummary((prev) =>
+                                      prev && prev.pdfQuestions
+                                        ? {
+                                            ...prev,
+                                            pdfQuestions: prev.pdfQuestions.map((r, i) =>
+                                              i === rIdx ? { ...r, [field]: value } : r
+                                            ),
+                                          }
+                                        : prev
+                                    );
+                                  }
+                                };
+                                return (
+                                  <div key={rIdx} className="p-3 space-y-2 text-xs">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <p className="font-semibold text-slate-800 truncate flex-1">
+                                        <span className="font-mono text-slate-400 mr-1.5">#{rIdx + 1}</span>
+                                        {row.question_en || row.question || row.question_hi || 'Diagram Question'}
+                                      </p>
+                                      <button
+                                        type="button"
+                                        onClick={() => setUploadPreviewOpenIdx(isOpen ? null : rIdx)}
+                                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer shrink-0 ${
+                                          row.image_url || optImgCount > 0
+                                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                            : 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                                        }`}
+                                      >
+                                        {isOpen ? 'Done' : row.image_url || optImgCount > 0 ? `Images (Q:${row.image_url ? 1 : 0}, Opt:${optImgCount})` : '+ Attach Images'}
+                                      </button>
+                                    </div>
+                                    {isOpen && (
+                                      <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2.5">
+                                        <DriveImageUploader
+                                          compact
+                                          label="Question Diagram"
+                                          value={row.image_url || ''}
+                                          onChange={(url) => updateUploadRowField('image_url', url)}
+                                          examName={name.trim() || undefined}
+                                          subjectName={subjects.find((s) => s.id === subjectId)?.name}
+                                        />
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                          {(['A', 'B', 'C', 'D'] as const).map((ltr) => {
+                                            const lw = ltr.toLowerCase();
+                                            const imgKey = `option_${lw}_image_url`;
+                                            const txtKey = `option_${lw}_en`;
+                                            return (
+                                              <div key={ltr} className="bg-white p-2 rounded-lg border border-slate-200 space-y-1.5">
+                                                <DriveImageUploader
+                                                  compact
+                                                  label={`Option ${ltr} Image`}
+                                                  value={row[imgKey] || ''}
+                                                  onChange={(url) => {
+                                                    updateUploadRowField(imgKey, url);
+                                                    if (url && row[txtKey] === `Option ${ltr}`) {
+                                                      updateUploadRowField(txtKey, '');
+                                                    }
+                                                  }}
+                                                  examName={name.trim() || undefined}
+                                                  subjectName={subjects.find((s) => s.id === subjectId)?.name}
+                                                />
+                                                <input
+                                                  type="text"
+                                                  value={row[txtKey] ?? ''}
+                                                  onChange={(e) => updateUploadRowField(txtKey, e.target.value)}
+                                                  placeholder={`Option ${ltr} text (blank = image only)`}
+                                                  className="w-full px-2 py-1 border border-slate-200 rounded text-[11px] bg-slate-50"
+                                                />
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -2259,7 +2927,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                               <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-2xs space-y-1">
                                 <div className="flex items-center justify-between">
                                   <label className="block font-bold text-slate-800 text-[11px]">
-                                    Question Statement (English) *
+                                    Question Statement (English)
                                   </label>
                                   <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 font-bold text-[9px] uppercase tracking-wider">
                                     English
@@ -2267,10 +2935,9 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                                 </div>
                                 <textarea
                                   rows={3}
-                                  required
                                   value={quickQEn}
                                   onChange={(e) => setQuickQEn(e.target.value)}
-                                  placeholder="Type English question statement here..."
+                                  placeholder="Type English question statement here (optional if diagram-only)..."
                                   className="w-full p-2.5 border border-slate-200 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden bg-slate-50/50 focus:bg-white"
                                 />
                               </div>
@@ -2278,7 +2945,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                               <div className="bg-white p-3 rounded-xl border border-amber-200 shadow-2xs space-y-1">
                                 <div className="flex items-center justify-between">
                                   <label className="block font-bold text-slate-800 text-[11px]">
-                                    Question Statement (Hindi Translation) *
+                                    Question Statement (Hindi Translation)
                                   </label>
                                   <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[9px] uppercase tracking-wider">
                                     Hindi
@@ -2286,10 +2953,9 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                                 </div>
                                 <textarea
                                   rows={3}
-                                  required
                                   value={quickQHi}
                                   onChange={(e) => setQuickQHi(e.target.value)}
-                                  placeholder="Enter question in Hindi..."
+                                  placeholder="Enter question in Hindi (optional)..."
                                   className="w-full p-2.5 border border-amber-200 rounded-lg text-xs focus:ring-2 focus:ring-amber-500 outline-hidden bg-amber-50/20 focus:bg-white"
                                 />
                               </div>
@@ -2297,28 +2963,26 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                           ) : quickLanguageMode === 'en' ? (
                             <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs space-y-1">
                               <label className="block font-bold text-slate-800 text-xs">
-                                Question Statement (English) *
+                                Question Statement (English)
                               </label>
                               <textarea
                                 rows={3}
-                                required
                                 value={quickQEn}
                                 onChange={(e) => setQuickQEn(e.target.value)}
-                                placeholder="Type English question statement here..."
+                                placeholder="Type English question statement here (optional if diagram-only)..."
                                 className="w-full p-2.5 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 outline-hidden"
                               />
                             </div>
                           ) : (
                             <div className="bg-white p-3.5 rounded-xl border border-amber-200 shadow-2xs space-y-1">
                               <label className="block font-bold text-slate-800 text-xs">
-                                Question Statement (Hindi) *
+                                Question Statement (Hindi)
                               </label>
                               <textarea
                                 rows={3}
-                                required
                                 value={quickQHi}
                                 onChange={(e) => setQuickQHi(e.target.value)}
-                                placeholder="Enter question in Hindi..."
+                                placeholder="Enter question in Hindi (optional if diagram-only)..."
                                 className="w-full p-2.5 border border-amber-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-500 outline-hidden"
                               />
                             </div>
@@ -2328,10 +2992,10 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
                             <span className="font-bold text-slate-800 text-xs uppercase tracking-wider">
-                              Answer Options (A, B, C, D) & Correct Key
+                              Answer Options (A, B, C, D) &amp; Correct Key
                             </span>
                             <span className="text-[11px] text-slate-500 font-medium">
-                              Select the radio button next to the correct answer
+                              Enter text, upload an image (image-only allowed), or both
                             </span>
                           </div>
 
@@ -2344,18 +3008,25 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                               letter === 'A' ? quickOptAHi : letter === 'B' ? quickOptBHi : letter === 'C' ? quickOptCHi : quickOptDHi;
                             const setHiVal =
                               letter === 'A' ? setQuickOptAHi : letter === 'B' ? setQuickOptBHi : letter === 'C' ? setQuickOptCHi : setQuickOptDHi;
+                            const optImgVal =
+                              letter === 'A' ? quickOptAImageUrl : letter === 'B' ? quickOptBImageUrl : letter === 'C' ? quickOptCImageUrl : quickOptDImageUrl;
+                            const setOptImgVal =
+                              letter === 'A' ? setQuickOptAImageUrl : letter === 'B' ? setQuickOptBImageUrl : letter === 'C' ? setQuickOptCImageUrl : setQuickOptDImageUrl;
                             const isCorrect = quickCorrect === letter;
+                            const isImgOpen = quickInlineOptImgLetter === letter || Boolean(optImgVal);
+                            const quickExamName = name.trim() || undefined;
+                            const quickSubName = subjects.find((s) => s.id === (quickSubjectId || subjectId))?.name;
 
                             return (
                               <div
                                 key={letter}
-                                className={`p-3 rounded-xl border transition ${
+                                className={`p-3 rounded-xl border transition space-y-2.5 ${
                                   isCorrect
                                     ? 'bg-emerald-50/60 border-emerald-300 ring-1 ring-emerald-300'
                                     : 'bg-slate-50/50 border-slate-200 hover:border-slate-300'
                                 }`}
                               >
-                                <div className="flex items-center justify-between mb-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
                                   <div className="flex items-center space-x-2">
                                     <span className={`w-6 h-6 rounded-lg flex items-center justify-center font-black text-xs ${
                                       isCorrect ? 'bg-emerald-600 text-white shadow-xs' : 'bg-slate-200 text-slate-700'
@@ -2363,6 +3034,20 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                                       {letter}
                                     </span>
                                     <span className="font-bold text-slate-800 text-xs">Option {letter}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setQuickInlineOptImgLetter(quickInlineOptImgLetter === letter ? null : letter)
+                                      }
+                                      className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-md border text-[10px] font-bold cursor-pointer ${
+                                        optImgVal
+                                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                          : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'
+                                      }`}
+                                    >
+                                      <ImageIcon className="w-3 h-3" />
+                                      <span>{optImgVal ? 'Image Added' : isImgOpen ? 'Hide Image' : '+ Option Image'}</span>
+                                    </button>
                                   </div>
 
                                   <label className="flex items-center space-x-1.5 cursor-pointer bg-white px-2.5 py-1 rounded-lg border border-slate-200 shadow-2xs hover:bg-slate-50">
@@ -2383,39 +3068,48 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                     <input
                                       type="text"
-                                      required
                                       value={enVal}
                                       onChange={(e) => setEnVal(e.target.value)}
-                                      placeholder={`Option ${letter} in English *`}
+                                      placeholder={`Option ${letter} English (optional if image uploaded)`}
                                       className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-indigo-500 outline-hidden"
                                     />
                                     <input
                                       type="text"
-                                      required
                                       value={hiVal}
                                       onChange={(e) => setHiVal(e.target.value)}
-                                      placeholder={`Option ${letter} in Hindi *`}
+                                      placeholder={`Option ${letter} Hindi (optional)`}
                                       className="w-full px-3 py-1.5 border border-amber-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-500 outline-hidden"
                                     />
                                   </div>
                                 ) : quickLanguageMode === 'en' ? (
                                   <input
                                     type="text"
-                                    required
                                     value={enVal}
                                     onChange={(e) => setEnVal(e.target.value)}
-                                    placeholder={`Option ${letter} in English *`}
+                                    placeholder={`Option ${letter} English (optional if image uploaded)`}
                                     className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-indigo-500 outline-hidden"
                                   />
                                 ) : (
                                   <input
                                     type="text"
-                                    required
                                     value={hiVal}
                                     onChange={(e) => setHiVal(e.target.value)}
-                                    placeholder={`Option ${letter} in Hindi *`}
+                                    placeholder={`Option ${letter} Hindi (optional if image uploaded)`}
                                     className="w-full px-3 py-1.5 border border-amber-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-500 outline-hidden"
                                   />
+                                )}
+
+                                {isImgOpen && (
+                                  <div className="pt-1">
+                                    <DriveImageUploader
+                                      compact
+                                      label={`Option ${letter} Image / Diagram (Image-only option supported)`}
+                                      value={optImgVal}
+                                      onChange={setOptImgVal}
+                                      examName={quickExamName}
+                                      subjectName={quickSubName}
+                                    />
+                                  </div>
                                 )}
                               </div>
                             );
@@ -2513,59 +3207,76 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         </div>
 
                         <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-4 shadow-2xs">
-                          <DriveImageUploader
-                            label="Question Diagram / Image (Google Drive Upload)"
-                            value={quickImageUrl}
-                            onChange={setQuickImageUrl}
-                            helperText="Upload any diagram or formula image to Google Drive."
-                          />
+                          {(() => {
+                            const quickExamName = name.trim() || undefined;
+                            const quickSubName = subjects.find((s) => s.id === (quickSubjectId || subjectId))?.name;
+                            return (
+                              <>
+                                <DriveImageUploader
+                                  label="Question Diagram / Image (Auto-Save to Gmail Drive)"
+                                  value={quickImageUrl}
+                                  onChange={setQuickImageUrl}
+                                  examName={quickExamName}
+                                  subjectName={quickSubName}
+                                />
 
-                          <div className="pt-2 border-t border-slate-100">
-                            <button
-                              type="button"
-                              onClick={() => setShowQuickOptionImages(!showQuickOptionImages)}
-                              className="w-full py-2.5 px-3 rounded-xl bg-slate-50 border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-bold flex items-center justify-between transition cursor-pointer"
-                            >
-                              <span className="flex items-center space-x-2">
-                                <ImageIcon className="w-4 h-4 text-indigo-600" />
-                                <span>Option Choice Diagrams (A, B, C, D)</span>
-                              </span>
-                              {showQuickOptionImages ? (
-                                <ChevronUp className="w-4 h-4 text-slate-500" />
-                              ) : (
-                                <ChevronDown className="w-4 h-4 text-slate-500" />
-                              )}
-                            </button>
+                                <div className="pt-2 border-t border-slate-100">
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowQuickOptionImages(!showQuickOptionImages)}
+                                    className="w-full py-2.5 px-3 rounded-xl bg-slate-50 border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-bold flex items-center justify-between transition cursor-pointer"
+                                  >
+                                    <span className="flex items-center space-x-2">
+                                      <ImageIcon className="w-4 h-4 text-indigo-600" />
+                                      <span>Option Choice Diagrams (A, B, C, D)</span>
+                                    </span>
+                                    {showQuickOptionImages ? (
+                                      <ChevronUp className="w-4 h-4 text-slate-500" />
+                                    ) : (
+                                      <ChevronDown className="w-4 h-4 text-slate-500" />
+                                    )}
+                                  </button>
 
-                            {showQuickOptionImages && (
-                              <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-4 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
-                                <DriveImageUploader
-                                  label="Option A Diagram"
-                                  value={quickOptAImageUrl}
-                                  onChange={setQuickOptAImageUrl}
-                                  compact
-                                />
-                                <DriveImageUploader
-                                  label="Option B Diagram"
-                                  value={quickOptBImageUrl}
-                                  onChange={setQuickOptBImageUrl}
-                                  compact
-                                />
-                                <DriveImageUploader
-                                  label="Option C Diagram"
-                                  value={quickOptCImageUrl}
-                                  onChange={setQuickOptCImageUrl}
-                                  compact
-                                />
-                                <DriveImageUploader
-                                  label="Option D Diagram"
-                                  value={quickOptDImageUrl}
-                                  onChange={setQuickOptDImageUrl}
-                                  compact
-                                />
-                              </div>
-                            )}
-                          </div>
+                                  {showQuickOptionImages && (
+                                    <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-4 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+                                      <DriveImageUploader
+                                        label="Option A Diagram"
+                                        value={quickOptAImageUrl}
+                                        onChange={setQuickOptAImageUrl}
+                                        compact
+                                        examName={quickExamName}
+                                        subjectName={quickSubName}
+                                      />
+                                      <DriveImageUploader
+                                        label="Option B Diagram"
+                                        value={quickOptBImageUrl}
+                                        onChange={setQuickOptBImageUrl}
+                                        compact
+                                        examName={quickExamName}
+                                        subjectName={quickSubName}
+                                      />
+                                      <DriveImageUploader
+                                        label="Option C Diagram"
+                                        value={quickOptCImageUrl}
+                                        onChange={setQuickOptCImageUrl}
+                                        compact
+                                        examName={quickExamName}
+                                        subjectName={quickSubName}
+                                      />
+                                      <DriveImageUploader
+                                        label="Option D Diagram"
+                                        value={quickOptDImageUrl}
+                                        onChange={setQuickOptDImageUrl}
+                                        compact
+                                        examName={quickExamName}
+                                        subjectName={quickSubName}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              </>
+                            );
+                          })()}
                         </div>
 
                         <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200">
@@ -2582,20 +3293,20 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                               type="button"
                               disabled={creatingQuickQ}
                               onClick={(e) => handleQuickAddQuestion(e, 'review')}
-                              className="w-full sm:w-auto justify-center min-h-[42px] px-4 py-2.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs flex items-center space-x-1.5 transition cursor-pointer disabled:opacity-50 shadow-2xs"
+                              className="w-full sm:w-auto justify-center min-h-[44px] px-4 py-2.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap disabled:opacity-50 shadow-2xs"
                             >
-                              <span>Save & Proceed to Review</span>
-                              <ChevronRight className="w-4 h-4 text-slate-500" />
+                              <span>Save &amp; Review</span>
+                              <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
                             </button>
 
                             <button
                               type="submit"
                               disabled={creatingQuickQ}
                               onClick={(e) => handleQuickAddQuestion(e, 'next')}
-                              className="w-full sm:w-auto justify-center min-h-[42px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 active:scale-98 text-white font-black text-xs flex items-center space-x-2 shadow-md transition cursor-pointer disabled:opacity-50"
+                              className="w-full sm:w-auto justify-center min-h-[44px] px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center space-x-2 shadow-xs transition cursor-pointer whitespace-nowrap disabled:opacity-50"
                             >
-                              <Plus className="w-4 h-4" />
-                              <span>{creatingQuickQ ? 'Saving Question...' : 'Save & Add Next Question'}</span>
+                              <Plus className="w-4 h-4 shrink-0" />
+                              <span>{creatingQuickQ ? 'Saving Question...' : 'Save & Add Next'}</span>
                             </button>
                           </div>
                         </div>
@@ -2667,30 +3378,30 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
 
               {currentStep === 'review' && (
                 <div className="space-y-4">
-                  <div className="bg-indigo-50 p-4 rounded-2xl border border-indigo-200 grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs tabular-nums">
                     <div>
                       <span className="text-slate-500 block text-[11px]">Exam Title</span>
-                      <span className="font-extrabold text-slate-900">{name || 'Untitled Exam'}</span>
+                      <span className="font-bold text-slate-900">{name || 'Untitled Exam'}</span>
                     </div>
 
                     <div>
                       <span className="text-slate-500 block text-[11px]">Discipline</span>
-                      <span className="font-extrabold text-indigo-700">
+                      <span className="font-bold text-blue-700">
                         {subjects.find((s) => s.id === subjectId)?.name || 'Multi-Subject Mock'}
                       </span>
                     </div>
 
                     <div>
-                      <span className="text-slate-500 block text-[11px]">Duration & Penalty</span>
-                      <span className="font-extrabold text-slate-900">
-                        {duration} Mins • -{negativeMarks} Neg
+                      <span className="text-slate-500 block text-[11px]">Duration &amp; Penalty</span>
+                      <span className="font-bold text-slate-900">
+                        {duration} Mins · -{negativeMarks} Neg
                       </span>
                     </div>
 
                     <div>
                       <span className="text-slate-500 block text-[11px]">Attached Questions</span>
-                      <span className="font-extrabold text-emerald-700 text-sm">
-                        {selectedQuestionsList.length} Questions ({selectedTotalMarks} Marks)
+                      <span className="font-bold text-emerald-700 text-sm">
+                        {selectedQuestionsList.length} Qs ({selectedTotalMarks} Marks)
                       </span>
                     </div>
                   </div>
@@ -2698,9 +3409,9 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   <div className="space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
                       <div>
-                        <h4 className="font-extrabold text-sm text-slate-900 flex items-center space-x-2">
-                          <Layers className="w-4 h-4 text-indigo-600" />
-                          <span>Review & Arrange Questions ({selectedQuestionsList.length})</span>
+                        <h4 className="font-display font-bold text-sm text-slate-900 flex items-center space-x-2">
+                          <Layers className="w-4 h-4 text-blue-600" />
+                          <span>Review &amp; Arrange Questions ({selectedQuestionsList.length})</span>
                         </h4>
                         <p className="text-[11px] text-slate-500">
                           Reorder questions and subject sections to control the exact sequence students see in the exam.
@@ -2711,10 +3422,10 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                         <button
                           type="button"
                           onClick={handleAutoGroupBySubject}
-                          className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold transition flex items-center space-x-1.5 shadow-2xs cursor-pointer"
+                          className="min-h-[40px] px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold transition flex items-center space-x-1.5 shadow-2xs cursor-pointer whitespace-nowrap"
                           title="Group all questions by subject contiguously"
                         >
-                          <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                          <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                           <span>Auto-Group by Subject</span>
                         </button>
                       )}
@@ -2903,13 +3614,13 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
               )}
             </div>
 
-            <div className="p-3 sm:p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="p-3 sm:p-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0 pb-safe">
               <div>
                 {currentStep === 'questions' && (
                   <button
                     type="button"
                     onClick={() => setCurrentStep('settings')}
-                    className="px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold hover:bg-slate-100 flex items-center space-x-1 cursor-pointer"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold hover:bg-slate-100 flex items-center space-x-1 cursor-pointer"
                   >
                     <ChevronLeft className="w-4 h-4" />
                     <span>Back to Settings</span>
@@ -2919,7 +3630,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   <button
                     type="button"
                     onClick={() => setCurrentStep('questions')}
-                    className="px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold hover:bg-slate-100 flex items-center space-x-1 cursor-pointer"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold hover:bg-slate-100 flex items-center space-x-1 cursor-pointer"
                   >
                     <ChevronLeft className="w-4 h-4" />
                     <span>Back to Questions</span>
@@ -2927,11 +3638,11 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center space-x-2">
+              <div className="flex items-center space-x-2 ml-auto">
                 <button
                   type="button"
                   onClick={() => setShowModal(false)}
-                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold hover:bg-slate-100 cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold hover:bg-slate-100 cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -2947,7 +3658,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                       setModalError(null);
                       setCurrentStep('questions');
                     }}
-                    className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center space-x-1 shadow-xs cursor-pointer"
+                    className="min-h-[44px] px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center space-x-1 shadow-xs cursor-pointer"
                   >
                     <span>Next: Add Questions</span>
                     <ChevronRight className="w-4 h-4" />
@@ -2958,7 +3669,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   <button
                     type="button"
                     onClick={() => setCurrentStep('review')}
-                    className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center space-x-1 shadow-xs cursor-pointer"
+                    className="min-h-[44px] px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center space-x-1 shadow-xs cursor-pointer"
                   >
                     <span>Next: Review & Finalize</span>
                     <ChevronRight className="w-4 h-4" />
@@ -2970,7 +3681,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                     type="button"
                     disabled={isSaving}
                     onClick={handleFinalSaveExam}
-                    className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center space-x-1.5 shadow-md transition cursor-pointer"
+                    className="min-h-[44px] px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center space-x-1.5 shadow-md transition cursor-pointer"
                   >
                     <CheckCircle2 className="w-4 h-4" />
                     <span>{isSaving ? 'Saving...' : isEditing ? 'Update & Save Exam' : 'Publish & Launch Exam'}</span>
@@ -3016,7 +3727,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   value={newSubName}
                   onChange={(e) => setNewSubName(e.target.value)}
                   placeholder="e.g. Current Affairs & Economics"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
                 />
               </div>
 
@@ -3027,7 +3738,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   value={newSubCode}
                   onChange={(e) => setNewSubCode(e.target.value)}
                   placeholder="e.g. CA-2026"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs uppercase"
+                  className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs uppercase"
                 />
               </div>
 
@@ -3038,7 +3749,7 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                   value={newSubDesc}
                   onChange={(e) => setNewSubDesc(e.target.value)}
                   placeholder="Short syllabus overview..."
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm sm:text-xs"
                 />
               </div>
 
@@ -3046,14 +3757,14 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowNewSubjectModal(false)}
-                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-bold hover:bg-slate-100 cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold hover:bg-slate-100 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={creatingSub}
-                  className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
                 >
                   {creatingSub ? 'Creating...' : 'Create Subject'}
                 </button>
@@ -3074,6 +3785,158 @@ export const ExamManagement: React.FC<ExamManagementProps> = ({
             loadInitialData();
           }}
         />
+      )}
+
+      {scheduleModalExam && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+              <div className="flex items-center space-x-2">
+                <CalendarClock className="w-5 h-5 text-amber-600" />
+                <h3 className="font-bold text-slate-900 text-sm">Schedule Exam Opening</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScheduleModalExam(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-600">
+                Set the exact date &amp; time when <strong className="text-slate-900">{scheduleModalExam.name}</strong> will automatically open for students.
+              </p>
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    Opening Date
+                  </label>
+                  <input
+                    type="date"
+                    value={scheduleDate}
+                    onChange={(e) => setScheduleDate(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-amber-500 focus:border-amber-500 outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    Opening Time (12-Hour Format)
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <span className="block text-[10px] font-semibold text-slate-500 mb-1 uppercase">Hour</span>
+                      <select
+                        value={scheduleHour12}
+                        onChange={(e) => setScheduleHour12(e.target.value)}
+                        className="w-full px-2.5 py-2.5 rounded-xl border border-slate-300 text-sm font-bold text-slate-900 bg-white focus:ring-2 focus:ring-amber-500 focus:border-amber-500 outline-none"
+                      >
+                        {Array.from({ length: 12 }, (_, idx) => {
+                          const val = String(idx + 1).padStart(2, '0');
+                          return (
+                            <option key={val} value={val}>
+                              {val}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+
+                    <div>
+                      <span className="block text-[10px] font-semibold text-slate-500 mb-1 uppercase">Minute</span>
+                      <select
+                        value={scheduleMinute}
+                        onChange={(e) => setScheduleMinute(e.target.value)}
+                        className="w-full px-2.5 py-2.5 rounded-xl border border-slate-300 text-sm font-bold text-slate-900 bg-white focus:ring-2 focus:ring-amber-500 focus:border-amber-500 outline-none"
+                      >
+                        {Array.from({ length: 60 }, (_, idx) => {
+                          const val = String(idx).padStart(2, '0');
+                          return (
+                            <option key={val} value={val}>
+                              {val}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+
+                    <div>
+                      <span className="block text-[10px] font-semibold text-slate-500 mb-1 uppercase">AM / PM</span>
+                      <div className="grid grid-cols-2 rounded-xl border border-slate-300 overflow-hidden bg-slate-50 h-[42px]">
+                        <button
+                          type="button"
+                          onClick={() => setSchedulePeriod('AM')}
+                          className={`text-xs font-extrabold transition cursor-pointer ${
+                            schedulePeriod === 'AM'
+                              ? 'bg-amber-600 text-white'
+                              : 'text-slate-600 hover:bg-slate-200'
+                          }`}
+                        >
+                          AM
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSchedulePeriod('PM')}
+                          className={`text-xs font-extrabold transition cursor-pointer ${
+                            schedulePeriod === 'PM'
+                              ? 'bg-amber-600 text-white'
+                              : 'text-slate-600 hover:bg-slate-200'
+                          }`}
+                        >
+                          PM
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {getScheduledDateObject() && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center justify-between">
+                    <span className="font-semibold">Selected Opening Time:</span>
+                    <span className="font-extrabold">
+                      {getScheduledDateObject()!.toLocaleString('en-IN', {
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: true,
+                      })}
+                    </span>
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={savingSchedule}
+                  onClick={() => handleSaveExamSchedule('live')}
+                  className="px-3.5 py-2.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold cursor-pointer"
+                >
+                  Open Live Now
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setScheduleModalExam(null)}
+                    className="px-3.5 py-2.5 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-100 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingSchedule || !getScheduledDateObject()}
+                    onClick={() => handleSaveExamSchedule('scheduled')}
+                    className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {savingSchedule ? 'Saving...' : 'Save Schedule'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       <ConfirmModal

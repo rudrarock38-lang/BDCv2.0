@@ -11,6 +11,14 @@ import { StudentAuthPage } from './components/student/StudentAuthPage';
 import { StudentProfileView } from './components/student/StudentProfileView';
 import { AdminPanel } from './components/admin/AdminPanel';
 import { Exam, ExamResult } from './types';
+import { onAuthStateChanged } from 'firebase/auth';
+import { firebaseAuth } from './lib/firebase';
+import { api } from './api/client';
+import {
+  getDataStorageMode,
+  hydrateLocalDbFromFirestore,
+  setDataStorageMode,
+} from './lib/firestoreSync';
 import { Lock } from 'lucide-react';
 
 function AppContent() {
@@ -29,17 +37,55 @@ function AppContent() {
       if (expiredRoleHint === 'admin' && sessionNotice) {
         setAdminModalOpen(true);
       }
-    } else if (user.role !== 'admin' && activePanel !== 'student') {
+    }
+  }, [user, expiredRoleHint, sessionNotice]);
+
+  // Keep non-admin users on the student portal
+  useEffect(() => {
+    if (user && user.role !== 'admin' && activePanel !== 'student') {
       setActivePanel('student');
     }
-  }, [user?.id, user?.role, activePanel, expiredRoleHint, sessionNotice]);
+  }, [user, activePanel, setActivePanel]);
+
+  // Auto-hydrate cloud data for admins when permanent storage mode is ON
+  useEffect(() => {
+    if (!user || user.role !== 'admin') return;
+    let active = true;
+    const syncModeAndHydrate = async () => {
+      try {
+        const s = await api.getSettings();
+        if (active && s && (s.storage_mode === 'local' || s.storage_mode === 'permanent')) {
+          if (getDataStorageMode() !== s.storage_mode) {
+            setDataStorageMode(s.storage_mode);
+          }
+        }
+      } catch {
+        // keep cached mode
+      }
+      if (active && getDataStorageMode() === 'permanent') {
+        void hydrateLocalDbFromFirestore();
+      }
+    };
+    void syncModeAndHydrate();
+    const unsub = onAuthStateChanged(firebaseAuth, (fbUser) => {
+      if (active && fbUser && fbUser.emailVerified && getDataStorageMode() === 'permanent') {
+        void hydrateLocalDbFromFirestore();
+      }
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [user?.id, user?.role]);
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-100 flex items-center justify-center">
-        <div className="text-center space-y-3">
-          <div className="w-12 h-12 border-4 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto"></div>
-          <p className="text-xs font-bold text-slate-600 tracking-wider uppercase">Loading Examination Portal...</p>
+      <div className="min-h-dvh bg-[#F1F5F9] flex items-center justify-center px-4">
+        <div className="text-center space-y-3.5">
+          <div className="w-11 h-11 border-[3px] border-blue-600 border-t-transparent rounded-full animate-spin mx-auto"></div>
+          <p className="text-xs font-display font-bold text-slate-700 tracking-wider uppercase">
+            Loading Examination Portal
+          </p>
         </div>
       </div>
     );
@@ -81,7 +127,13 @@ function AppContent() {
   const showAdminPanel = isUserAdmin && activePanel === 'admin';
 
   return (
-    <div className="min-h-screen bg-slate-100 flex flex-col font-sans overflow-x-clip">
+    <div
+      className={`min-h-dvh flex flex-col font-sans overflow-x-clip ${
+        showAdminPanel
+          ? 'bg-[#F1F5F9]'
+          : 'bg-gradient-to-b from-[#E6EEFF] via-[#EFF4FF] to-[#F5F8FF]'
+      }`}
+    >
       <Navbar
         activePanel={activePanel}
         isProfileActive={activeView === 'profile'}
@@ -89,7 +141,7 @@ function AppContent() {
         onLogoClick={() => setActiveView('dashboard')}
       />
 
-      <div className="flex-1">
+      <main className="flex-1 flex flex-col min-h-0">
         {!user ? (
           <ErrorBoundary scopeTitle="Portal Login">
             <StudentAuthPage
@@ -118,7 +170,7 @@ function AppContent() {
               setCurrentAttemptId(null);
             }}
           >
-            <div>
+            <div className="flex-1 flex flex-col min-h-0">
               {activeView === 'dashboard' && (
                 <StudentDashboard
                   onStartExam={(exam) => {
@@ -178,7 +230,7 @@ function AppContent() {
                       setActiveView('dashboard');
                       setCurrentExam(null);
                     }}
-                    className="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 transition cursor-pointer"
+                    className="min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 transition cursor-pointer whitespace-nowrap"
                   >
                     Return to Dashboard
                   </button>
@@ -187,28 +239,30 @@ function AppContent() {
             </div>
           </ErrorBoundary>
         )}
-      </div>
+      </main>
 
-      <footer className="mt-auto py-5 bg-white border-t border-slate-200 text-slate-400">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2.5 sm:gap-3 text-xs text-center sm:text-left">
-          <div className="flex items-center space-x-2">
-            <span>© 2026 Begusarai Digital Center (BDC). All rights reserved.</span>
-            <span className="hidden md:inline text-slate-300">|</span>
-            <span className="hidden md:inline text-slate-400 font-mono text-[11px]">CBT Examination Portal v3.0</span>
+      <footer className="mt-auto py-3.5 sm:py-4 bg-white/95 backdrop-blur-xs border-t border-blue-200/80 text-slate-500">
+        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-center sm:text-left">
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-0.5">
+            <span className="font-semibold text-blue-950">© 2026 Begusarai Digital Center (BDC)</span>
+            <span className="hidden md:inline text-blue-300" aria-hidden="true">·</span>
+            <span className="hidden md:inline text-blue-700/80 font-medium">Online Assessment Portal</span>
           </div>
 
-          <div className="flex items-center space-x-4">
-            <span className="text-[11px] text-slate-400">
-              Exam Hall Mode: Anti-Tamper Enabled
+          <div className="flex items-center justify-center gap-3 shrink-0">
+            <span className="text-[11px] text-slate-500 font-medium whitespace-nowrap">
+              Exam Hall Mode · Anti-Tamper Active
             </span>
             {!user && (
               <button
                 type="button"
                 onClick={() => setAdminModalOpen(true)}
-                className="text-slate-400 hover:text-purple-700 transition flex items-center cursor-pointer p-1 rounded-md hover:bg-slate-100"
+                className="min-h-[36px] text-slate-500 hover:text-slate-900 transition flex items-center space-x-1 cursor-pointer px-2.5 py-1 rounded-lg hover:bg-slate-100 text-[11px] font-semibold whitespace-nowrap shrink-0"
                 aria-label="Admin Access"
+                title="Examiner & Admin Sign In"
               >
-                <Lock className="w-3 h-3 text-slate-400" />
+                <Lock className="w-3 h-3 shrink-0" />
+                <span>Staff</span>
               </button>
             )}
           </div>

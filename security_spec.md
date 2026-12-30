@@ -9,6 +9,8 @@
 - **Result (`/results/{resultId}`)**: Evaluated scores & rank. Owner (`resource.data.student_id == request.auth.uid`) or Admin read only. **Admin/server write only** (`create`, `update`, `delete` restricted to `isAdmin()`) to prevent candidate score tampering.
 - **Settings (`/settings/{settingId}`)**: Public non-sensitive portal settings (`site_title`, `allow_student_registration`, `student_reg_otp_enabled`, etc.). No secrets or SMTP credentials stored in Firestore. Admin write only.
 - **Test Connectivity (`/test/connection`)**: Non-sensitive connectivity probe document (`allow get: if true; allow list, write: if false`).
+- **ExamPattern (`/exam_patterns/{patternId}`)**: Independent competitive exam blueprint metadata. Authenticated read, Admin write only.
+- **PyqDocument (`/pyq_documents/{documentId}`)**: Archived source PYQ PDF metadata & Google Drive links (`"Pariksha CBT Source PDFs"`). Admin read & write only. Never stores PDF binaries or Base64 data URIs.
 
 ## 2. Authorization & Role Checks
 - `isAuthenticated()`: `request.auth != null`

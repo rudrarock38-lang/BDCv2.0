@@ -15,7 +15,8 @@ import {
   Lock,
   Award,
   Database,
-  Cloud
+  Cloud,
+  FolderKanban
 } from 'lucide-react';
 import { firebaseConfig } from '../../lib/firebase';
 
@@ -41,6 +42,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
 
   useEffect(() => {
     loadStats();
+    const onCloudHydrated = () => {
+      void loadStats();
+    };
+    window.addEventListener('pariksha:cloud-hydrated', onCloudHydrated);
+    return () => {
+      window.removeEventListener('pariksha:cloud-hydrated', onCloudHydrated);
+    };
   }, []);
 
   const loadStats = async () => {
@@ -58,57 +66,62 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
 
   if (loading) {
     return (
-      <div className="p-8 text-center text-slate-500">
-        <div className="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600 mb-2"></div>
-        <p className="text-xs font-semibold">Loading Admin Dashboard metrics...</p>
+      <div className="p-10 text-center text-slate-500">
+        <div className="inline-block animate-spin rounded-full h-8 w-8 border-2 border-blue-600 border-t-transparent mb-2"></div>
+        <p className="text-xs font-semibold uppercase tracking-wider text-slate-600">Loading dashboard metrics...</p>
       </div>
     );
   }
 
   return (
-    <div className="p-3.5 sm:p-6 lg:p-8 space-y-6 sm:space-y-8">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
+      {/* Executive Header & Action Strip */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
-            Administrator Overview
+          <div className="text-[11px] font-mono font-bold uppercase tracking-wider text-blue-700">
+            Examination Controller Overview
+          </div>
+          <h1 className="text-2xl sm:text-[28px] font-display font-extrabold text-slate-900 tracking-tight mt-0.5">
+            Center Operations Dashboard
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            Real-time test statistics, question bank health, and candidate attempt monitoring.
+            Live candidate participation, question vault health, and examination control.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full md:w-auto">
           <button
             type="button"
             onClick={() => onNavigate('exams')}
-            className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-1.5 transition cursor-pointer"
+            className="min-h-[44px] px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl flex items-center justify-center space-x-1.5 transition cursor-pointer shadow-xs whitespace-nowrap shrink-0"
           >
-            <PlusCircle className="w-4 h-4" />
+            <PlusCircle className="w-4 h-4 shrink-0" />
             <span>Create Exam</span>
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('questions')}
-            className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-xl shadow-xs flex items-center space-x-1.5 transition cursor-pointer"
+            onClick={() => onNavigate('vault')}
+            className="min-h-[44px] px-3.5 py-2 bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold rounded-xl flex items-center justify-center space-x-1.5 transition cursor-pointer shadow-xs whitespace-nowrap shrink-0"
           >
-            <PlusCircle className="w-4 h-4" />
-            <span>Add Question</span>
+            <FolderKanban className="w-4 h-4 text-blue-400 shrink-0" />
+            <span>PYQ Vault</span>
           </button>
           <button
             type="button"
             onClick={() => onNavigate('bulk-upload')}
-            className="px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-xl shadow-2xs flex items-center space-x-1.5 transition cursor-pointer"
+            className="min-h-[44px] px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-xl flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
-            <Upload className="w-4 h-4 text-slate-500" />
+            <Upload className="w-4 h-4 text-slate-500 shrink-0" />
             <span>Bulk Upload</span>
           </button>
           <button
             type="button"
             onClick={loadStats}
-            className="p-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 transition cursor-pointer"
+            className="min-h-[44px] min-w-[44px] px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-slate-600 hover:bg-slate-50 flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
             title="Refresh"
           >
-            <RotateCcw className="w-4 h-4" />
+            <RotateCcw className="w-4 h-4 shrink-0" />
+            <span className="text-xs font-bold sm:hidden">Refresh</span>
           </button>
         </div>
       </div>
@@ -120,90 +133,126 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
         </div>
       )}
 
-      <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
-        <div
+      {/* Clean Symmetric Tabular KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4 items-stretch">
+        <button
+          type="button"
           onClick={() => onNavigate('students')}
-          className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs hover:border-indigo-300 hover:shadow-xs transition cursor-pointer"
+          className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/90 hover:border-blue-300 hover:shadow-xs transition cursor-pointer group flex flex-col justify-between"
         >
-          <div className="flex items-center justify-between text-blue-600 mb-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Students</span>
-            <Users className="w-5 h-5" />
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Students</span>
+            <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center group-hover:bg-blue-600 group-hover:text-white transition-colors shrink-0">
+              <Users className="w-4 h-4" />
+            </div>
           </div>
-          <div className="text-2xl sm:text-3xl font-black text-slate-900">{stats?.totalStudents || 0}</div>
-          <span className="text-[11px] text-slate-500 mt-1 block">Registered Candidates</span>
-        </div>
+          <div>
+            <div className="text-2xl sm:text-3xl font-display font-extrabold text-slate-900 tabular-nums">
+              {stats?.totalStudents || 0}
+            </div>
+            <span className="text-[11px] text-slate-500 mt-1 block">Registered Candidates</span>
+          </div>
+        </button>
 
-        <div
+        <button
+          type="button"
           onClick={() => onNavigate('questions')}
-          className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs hover:border-indigo-300 hover:shadow-xs transition cursor-pointer"
+          className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/90 hover:border-blue-300 hover:shadow-xs transition cursor-pointer group flex flex-col justify-between"
         >
-          <div className="flex items-center justify-between text-indigo-600 mb-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Question Bank</span>
-            <HelpCircle className="w-5 h-5" />
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Question Bank</span>
+            <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center group-hover:bg-indigo-600 group-hover:text-white transition-colors shrink-0">
+              <HelpCircle className="w-4 h-4" />
+            </div>
           </div>
-          <div className="text-2xl sm:text-3xl font-black text-slate-900">{stats?.totalQuestions || 0}</div>
-          <span className="text-[11px] text-slate-500 mt-1 block">Bilingual Questions</span>
-        </div>
+          <div>
+            <div className="text-2xl sm:text-3xl font-display font-extrabold text-slate-900 tabular-nums">
+              {stats?.totalQuestions || 0}
+            </div>
+            <span className="text-[11px] text-slate-500 mt-1 block">Bilingual Questions</span>
+          </div>
+        </button>
 
-        <div
+        <button
+          type="button"
           onClick={() => onNavigate('exams')}
-          className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs hover:border-indigo-300 hover:shadow-xs transition cursor-pointer"
+          className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/90 hover:border-blue-300 hover:shadow-xs transition cursor-pointer group flex flex-col justify-between"
         >
-          <div className="flex items-center justify-between text-purple-600 mb-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Total Exams</span>
-            <BookOpen className="w-5 h-5" />
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Total Exams</span>
+            <div className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center group-hover:bg-[#0F172A] group-hover:text-white transition-colors shrink-0">
+              <BookOpen className="w-4 h-4" />
+            </div>
           </div>
-          <div className="text-2xl sm:text-3xl font-black text-slate-900">{stats?.totalExams || 0}</div>
-          <span className="text-[11px] text-slate-500 mt-1 block">Created Papers</span>
-        </div>
+          <div>
+            <div className="text-2xl sm:text-3xl font-display font-extrabold text-slate-900 tabular-nums">
+              {stats?.totalExams || 0}
+            </div>
+            <span className="text-[11px] text-slate-500 mt-1 block">Mock & PYQ Papers</span>
+          </div>
+        </button>
 
-        <div
+        <button
+          type="button"
           onClick={() => onNavigate('monitoring')}
-          className="bg-white p-5 rounded-2xl border border-emerald-200 bg-emerald-50/20 shadow-2xs hover:border-emerald-400 hover:shadow-xs transition cursor-pointer"
+          className="text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/90 hover:border-emerald-300 hover:shadow-xs transition cursor-pointer group flex flex-col justify-between"
         >
-          <div className="flex items-center justify-between text-emerald-600 mb-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-emerald-700">Live Exams</span>
-            <Clock className="w-5 h-5" />
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">Live Exams</span>
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center group-hover:bg-emerald-600 group-hover:text-white transition-colors shrink-0">
+              <Clock className="w-4 h-4" />
+            </div>
           </div>
-          <div className="text-2xl sm:text-3xl font-black text-emerald-700">{stats?.activeExams || 0}</div>
-          <span className="text-[11px] text-emerald-600 mt-1 block">Currently Active</span>
-        </div>
+          <div>
+            <div className="text-2xl sm:text-3xl font-display font-extrabold text-emerald-700 tabular-nums">
+              {stats?.activeExams || 0}
+            </div>
+            <span className="text-[11px] text-emerald-700/80 mt-1 block">Active for Students</span>
+          </div>
+        </button>
 
-        <div
+        <button
+          type="button"
           onClick={() => onNavigate('results')}
-          className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs hover:border-indigo-300 hover:shadow-xs transition cursor-pointer"
+          className="col-span-2 lg:col-span-1 text-left bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/90 hover:border-blue-300 hover:shadow-xs transition cursor-pointer group flex flex-col justify-between"
         >
-          <div className="flex items-center justify-between text-amber-600 mb-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Submissions</span>
-            <CheckCircle2 className="w-5 h-5" />
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Submissions</span>
+            <div className="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center group-hover:bg-amber-600 group-hover:text-white transition-colors shrink-0">
+              <CheckCircle2 className="w-4 h-4" />
+            </div>
           </div>
-          <div className="text-2xl sm:text-3xl font-black text-slate-900">{stats?.completedAttempts || 0}</div>
-          <span className="text-[11px] text-slate-500 mt-1 block">Completed Attempts</span>
-        </div>
+          <div>
+            <div className="text-2xl sm:text-3xl font-display font-extrabold text-slate-900 tabular-nums">
+              {stats?.completedAttempts || 0}
+            </div>
+            <span className="text-[11px] text-slate-500 mt-1 block">Completed Attempts</span>
+          </div>
+        </button>
       </div>
 
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 rounded-2xl p-4 sm:p-5 text-white flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-sm border border-slate-800">
-        <div className="flex items-start space-x-3 sm:space-x-3.5 min-w-0">
-          <div className="p-3 bg-amber-500/15 border border-amber-500/30 rounded-xl text-amber-400 shrink-0">
-            <Database className="w-6 h-6" />
+      {/* Firebase Cloud Strip */}
+      <div className="bg-[#0F172A] bg-arch-grid rounded-2xl p-4 sm:p-5 text-white flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border border-slate-800">
+        <div className="flex items-start space-x-3.5 min-w-0">
+          <div className="p-2.5 bg-amber-500/15 border border-amber-500/30 rounded-xl text-amber-400 shrink-0">
+            <Database className="w-5 h-5" />
           </div>
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-              <span className="text-sm font-bold text-white">Google Firebase Firestore Cloud</span>
-              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
-                Connected Live
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-display font-bold text-white">Google Firebase Firestore Cloud</span>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                · Synchronized
               </span>
             </div>
             <p className="text-xs text-slate-300 mt-0.5 break-words">
-              Project <code className="text-amber-300 font-mono break-all">{firebaseConfig.projectId}</code> • All candidate, exam, question, and result records synchronized.
+              Project <code className="text-amber-300 font-mono break-all">{firebaseConfig.projectId}</code> · Real-time candidate, vault, exam & scorecard sync.
             </p>
           </div>
         </div>
         <button
           type="button"
           onClick={() => onNavigate('firebase')}
-          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl shadow-xs transition flex items-center space-x-2 shrink-0 cursor-pointer"
+          className="w-full sm:w-auto justify-center min-h-[44px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl transition flex items-center space-x-2 shrink-0 cursor-pointer"
         >
           <Cloud className="w-3.5 h-3.5" />
           <span>Manage Cloud Sync</span>
@@ -211,17 +260,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
         </button>
       </div>
 
+      {/* Two-Column Activity Tables */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
-          <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-bold text-slate-900 flex items-center space-x-2">
-              <BookOpen className="w-4 h-4 text-indigo-600" />
-              <span>Recent Exams</span>
+        <div className="bg-white rounded-2xl border border-slate-200/90 overflow-hidden">
+          <div className="p-4 sm:p-5 border-b border-slate-100 flex items-center justify-between gap-2">
+            <h2 className="text-sm font-display font-bold text-slate-900 flex items-center space-x-2 min-w-0">
+              <BookOpen className="w-4 h-4 text-blue-600 shrink-0" />
+              <span className="truncate">Recent Examinations</span>
             </h2>
             <button
               type="button"
               onClick={() => onNavigate('exams')}
-              className="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center space-x-1 cursor-pointer"
+              className="text-xs font-bold text-blue-600 hover:text-blue-800 flex items-center space-x-1 cursor-pointer whitespace-nowrap shrink-0"
             >
               <span>View All</span>
               <ArrowRight className="w-3.5 h-3.5" />
@@ -231,25 +281,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
           <div className="divide-y divide-slate-100">
             {stats?.recentExams && stats.recentExams.length > 0 ? (
               stats.recentExams.map((exam) => (
-                <div key={exam.id} className="p-3.5 sm:p-4 hover:bg-slate-50 transition flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="font-bold text-xs text-slate-900">{exam.name}</h3>
-                    <div className="text-[11px] text-slate-500 mt-0.5 space-x-2">
+                <div key={exam.id} className="p-3.5 sm:p-4 hover:bg-slate-50/80 transition flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="font-bold text-xs text-slate-900 truncate">{exam.name}</h3>
+                    <div className="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">
                       <span>{exam.duration_minutes} mins</span>
-                      <span>•</span>
-                      <span>{exam.question_count || exam.total_questions} Questions</span>
-                      <span>•</span>
+                      <span className="text-slate-300">·</span>
+                      <span>{exam.question_count || exam.total_questions} Qs</span>
+                      <span className="text-slate-300">·</span>
                       <span>{exam.attempt_count || 0} Attempts</span>
                     </div>
                   </div>
-                  <div>
+                  <div className="shrink-0">
                     <span
-                      className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                      className={`text-[11px] font-bold uppercase tracking-wider ${
                         exam.status === 'live'
-                          ? 'bg-emerald-100 text-emerald-800'
+                          ? 'text-emerald-700'
                           : exam.status === 'scheduled'
-                          ? 'bg-blue-100 text-blue-800'
-                          : 'bg-slate-100 text-slate-700'
+                          ? 'text-blue-700'
+                          : 'text-slate-500'
                       }`}
                     >
                       {exam.status}
@@ -263,23 +313,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
-          <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-bold text-slate-900 flex items-center space-x-2">
-                <Award className="w-4 h-4 text-indigo-600" />
-                <span>Student Exam Scores & Release Status</span>
+        <div className="bg-white rounded-2xl border border-slate-200/90 overflow-hidden">
+          <div className="p-4 sm:p-5 border-b border-slate-100 flex items-start sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-sm font-display font-bold text-slate-900 flex items-center space-x-2">
+                <Award className="w-4 h-4 text-blue-600 shrink-0" />
+                <span className="truncate">Candidate Submissions & Visibility</span>
               </h2>
-              <span className="text-[11px] text-slate-400">
-                Latest candidate submissions & portal visibility
+              <span className="text-[11px] text-slate-400 block mt-0.5">
+                Latest attempts & scorecard release toggles
               </span>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('results')}
-              className="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center space-x-1 cursor-pointer"
+              className="text-xs font-bold text-blue-600 hover:text-blue-800 flex items-center space-x-1 cursor-pointer whitespace-nowrap shrink-0"
             >
-              <span>Manage & Release Scores</span>
+              <span>Manage Scores</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -291,12 +341,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
                 const isToggling = togglingResultId === r.id;
 
                 return (
-                  <div key={r.id} className="p-3.5 sm:p-4 hover:bg-slate-50 transition flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-3">
+                  <div key={r.id} className="p-3.5 sm:p-4 hover:bg-slate-50/80 transition flex items-center justify-between gap-3">
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                         <h3 className="font-bold text-xs text-slate-900 truncate">{r.student_name}</h3>
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold">
-                          {r.roll_number}
+                        <span className="text-[11px] font-mono text-slate-500 font-semibold">
+                          · {r.roll_number}
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-500 mt-0.5 truncate">
@@ -304,13 +354,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
                       </div>
                     </div>
 
-                    <div className="flex items-center space-x-3 shrink-0">
+                    <div className="flex items-center space-x-2.5 sm:space-x-3 shrink-0 tabular-nums">
                       <div className="text-right">
-                        <span className="text-xs font-black text-slate-900 block">
+                        <span className="text-xs font-bold text-slate-900 block">
                           {r.final_score} / {r.total_marks || r.total_questions}
                         </span>
-                        <span className="text-[10px] font-bold text-emerald-600 block">
-                          {r.percentage}% ({r.accuracy}% acc)
+                        <span className="text-[10px] font-semibold text-emerald-700 block">
+                          {r.percentage}%
                         </span>
                       </div>
 
@@ -336,10 +386,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
                             setTogglingResultId(null);
                           }
                         }}
-                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition flex items-center space-x-1 cursor-pointer ${
+                        className={`min-h-[44px] sm:min-h-[38px] px-3 py-1.5 rounded-lg text-[11px] font-bold border transition flex items-center space-x-1 cursor-pointer whitespace-nowrap shrink-0 ${
                           isPublished
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                            : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                            : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
                         }`}
                         title={isPublished ? 'Score visible to student. Click to hide.' : 'Score withheld. Click to show.'}
                       >

@@ -23,7 +23,11 @@ import {
   Minimize2,
   PanelRightClose,
   PanelRightOpen,
+  Calculator as CalculatorIcon,
 } from 'lucide-react';
+import { StudentCalculator } from './StudentCalculator';
+import { detectMathOrReasoningQuestion } from '../../lib/safeCalculator';
+import { syncStudentAttemptToFirestore } from '../../lib/firestoreSync';
 
 interface CBTExamScreenProps {
   exam: Exam;
@@ -82,6 +86,13 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
 
   const [showSubmitModal, setShowSubmitModal] = useState(false);
   const [submitReason, setSubmitReason] = useState<'user' | 'time_up'>('user');
+
+  const [calculatorAllowed, setCalculatorAllowed] = useState<boolean>(
+    exam.calculator_enabled !== 0 && exam.calculator_enabled !== false
+  );
+  const [calcOpen, setCalcOpen] = useState(false);
+  const [calcPinned, setCalcPinned] = useState(false);
+  const [calcUserDismissed, setCalcUserDismissed] = useState(false);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const attemptIdRef = useRef<string | null>(null);
@@ -143,30 +154,77 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
     };
   }, [user]);
 
+  const getBackupKey = () => (user?.id && exam?.id ? `pariksha_cbt_backup_${exam.id}_${user.id}` : '');
+
   const initSession = async () => {
     try {
       setLoading(true);
       const res = await api.startExamAttempt(exam.id, user!.id);
 
       if (res.already_completed && res.attempt_id) {
+        const key = getBackupKey();
+        if (key) {
+          try { localStorage.removeItem(key); } catch { /* ignore */ }
+        }
         const existingRes = await api.getAttemptResult(res.attempt_id);
         onExamSubmitted(existingRes.result);
         return;
       }
 
+      attemptIdRef.current = res.attempt_id;
       setAttemptId(res.attempt_id);
+      if (user?.id) {
+        void syncStudentAttemptToFirestore({
+          id: res.attempt_id,
+          exam_id: exam.id,
+          student_id: user.id,
+          status: 'in_progress',
+          start_time: new Date().toISOString(),
+        });
+      }
+      if (res.calculator_enabled !== undefined) {
+        setCalculatorAllowed(Boolean(res.calculator_enabled));
+      }
       const organizedQuestions = groupQuestionsBySubject(res.questions || []);
       setQuestions(organizedQuestions);
       setRemainingSeconds(res.remaining_seconds);
 
+      let localBackup: Record<string, SavedAnswer> = {};
+      const key = getBackupKey();
+      if (key) {
+        try {
+          const raw = localStorage.getItem(key);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+              localBackup = parsed.answers && typeof parsed.answers === 'object' ? parsed.answers : parsed;
+            }
+          }
+        } catch {
+          localBackup = {};
+        }
+      }
+
       const initialAnswers: Record<string, SavedAnswer> = {};
       organizedQuestions.forEach((q, idx) => {
         const saved = res.saved_answers?.[q.id];
+        const backed = localBackup?.[q.id];
         initialAnswers[q.id] = {
           question_id: q.id,
-          selected_option: saved?.selected_option || null,
-          is_marked_for_review: saved ? Boolean(saved.is_marked_for_review) : false,
-          is_visited: idx === 0 ? true : saved ? Boolean(saved.is_visited) : false,
+          selected_option: saved?.selected_option || backed?.selected_option || null,
+          is_marked_for_review: saved
+            ? Boolean(saved.is_marked_for_review)
+            : backed
+            ? Boolean(backed.is_marked_for_review)
+            : false,
+          is_visited:
+            idx === 0
+              ? true
+              : saved
+              ? Boolean(saved.is_visited)
+              : backed
+              ? Boolean(backed.is_visited)
+              : false,
         };
       });
       setAnswers(initialAnswers);
@@ -179,6 +237,34 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
       setLoading(false);
     }
   };
+
+  // Mirror every answer change to localStorage so 5-hour+ exams survive refresh/Wi-Fi drops
+  useEffect(() => {
+    const key = getBackupKey();
+    if (!key || loading || Object.keys(answers).length === 0) return;
+    try {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          exam_id: exam.id,
+          attempt_id: attemptIdRef.current || attemptId,
+          updated_at: Date.now(),
+          answers,
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [answers, loading, exam.id, attemptId]);
+
+  // Silent session keep-alive every 5 minutes during long exams (2h-5h+)
+  useEffect(() => {
+    if (loading || isSubmitting) return;
+    const keepAlive = setInterval(() => {
+      void api.checkSession().catch(() => {});
+    }, 5 * 60 * 1000);
+    return () => clearInterval(keepAlive);
+  }, [loading, isSubmitting]);
 
   useEffect(() => {
     if (loading || remainingSeconds <= 0 || isSubmitting) return;
@@ -237,27 +323,113 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
   const currentQuestion = questions[currentIndex];
   const currentAnswer = currentQuestion ? answers[currentQuestion.id] : null;
 
+  const calcDetection = useMemo(
+    () => detectMathOrReasoningQuestion(currentQuestion),
+    [currentQuestion]
+  );
+
+  useEffect(() => {
+    if (!calculatorAllowed) {
+      setCalcOpen(false);
+      return;
+    }
+    if (calcPinned) {
+      setCalcOpen(true);
+      return;
+    }
+    if (calcDetection.isMathOrReasoning) {
+      if (!calcUserDismissed && typeof window !== 'undefined' && window.innerWidth >= 768) {
+        setCalcOpen(true);
+      }
+    } else {
+      setCalcOpen(false);
+    }
+  }, [calculatorAllowed, currentQuestion?.id, calcDetection.isMathOrReasoning, calcPinned, calcUserDismissed]);
+
+  const handleToggleCalculator = () => {
+    if (calcOpen) {
+      setCalcOpen(false);
+      if (calcDetection.isMathOrReasoning) {
+        setCalcUserDismissed(true);
+      }
+    } else {
+      setCalcUserDismissed(false);
+      setCalcOpen(true);
+    }
+  };
+
+  const handleCloseCalculator = () => {
+    setCalcOpen(false);
+    if (calcDetection.isMathOrReasoning) {
+      setCalcUserDismissed(true);
+    }
+  };
+
+  const pendingRetryRef = useRef<{
+    qId: string;
+    option: string | null;
+    markedForReview: boolean;
+    visited: boolean;
+  } | null>(null);
+
   const saveAnswerToServer = async (
     qId: string,
     option: string | null,
     markedForReview: boolean,
-    visited: boolean
+    visited: boolean,
+    isRetry = false
   ) => {
-    if (!attemptId) return;
-    setSaveStatus('saving');
+    const activeAttemptId = attemptIdRef.current || attemptId;
+    if (!activeAttemptId) return;
+    if (!isRetry) setSaveStatus('saving');
+    const payload = {
+      attempt_id: activeAttemptId,
+      exam_id: exam.id,
+      question_id: qId,
+      selected_option: option,
+      is_marked_for_review: markedForReview,
+      is_visited: visited,
+    };
     try {
-      await api.saveAnswer({
-        attempt_id: attemptId,
-        question_id: qId,
-        selected_option: option,
-        is_marked_for_review: markedForReview,
-        is_visited: visited,
-      });
+      await api.saveAnswer(payload);
+      pendingRetryRef.current = null;
       setSaveStatus('saved');
     } catch {
+      pendingRetryRef.current = { qId, option, markedForReview, visited };
+      if (!isRetry) {
+        try {
+          await new Promise((r) => setTimeout(r, 800));
+          await api.saveAnswer(payload);
+          pendingRetryRef.current = null;
+          setSaveStatus('saved');
+          return;
+        } catch {
+          // fall through to error state; background auto-retry will recover it
+        }
+      }
       setSaveStatus('error');
     }
   };
+
+  // Auto-retry failed live saves in the background even with zero mouse/user interaction
+  useEffect(() => {
+    if (saveStatus !== 'error') return;
+    const timer = window.setInterval(() => {
+      const pending = pendingRetryRef.current;
+      if (!pending) {
+        setSaveStatus('saved');
+        return;
+      }
+      void saveAnswerToServer(
+        pending.qId,
+        pending.option,
+        pending.markedForReview,
+        pending.visited,
+        true
+      );
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [saveStatus, exam.id]);
 
   const handleSelectOption = (optionLetter: 'A' | 'B' | 'C' | 'D') => {
     if (!currentQuestion) return;
@@ -574,41 +746,67 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
 
   const submitFinalExam = async (reason: 'user' | 'time_up' = 'user') => {
     const targetAttemptId = attemptIdRef.current || attemptId;
-    if (!targetAttemptId || isSubmittingRef.current) return;
+    if (isSubmittingRef.current) return;
+    if (!targetAttemptId) {
+      setShowSubmitModal(false);
+      setSubmitError('Active exam session missing. Please exit and start a fresh attempt.');
+      return;
+    }
     isSubmittingRef.current = true;
     setIsSubmitting(true);
     setSubmitError(null);
     setShowSubmitModal(false);
 
-    try {
-      const response = await api.submitExamAttempt(targetAttemptId);
-      const unwrapped = response?.result || response;
-      onExamSubmitted({
-        ...unwrapped,
-        attempt_id: unwrapped?.attempt_id || targetAttemptId,
-      });
-    } catch (err: any) {
-      if (reason === 'time_up') {
-        setTimeout(async () => {
-          try {
-            const retryResp = await api.submitExamAttempt(targetAttemptId);
-            const unwrappedRetry = retryResp?.result || retryResp;
-            onExamSubmitted({
-              ...unwrappedRetry,
-              attempt_id: unwrappedRetry?.attempt_id || targetAttemptId,
-            });
-          } catch (e: any) {
-            setSubmitError(`Auto-submission failed: ${e.message || err.message}. Please click Submit Test to retry.`);
-            isSubmittingRef.current = false;
-            setIsSubmitting(false);
-          }
-        }, 1000);
-      } else {
-        setSubmitError(`Submission failed: ${err.message || 'Network error'}. Please try submitting again.`);
-        isSubmittingRef.current = false;
-        setIsSubmitting(false);
+    const submitPayload = {
+      exam_id: exam.id,
+      answers: Object.values(answers).map((a) => ({
+        question_id: a.question_id,
+        selected_option: a.selected_option || null,
+        is_marked_for_review: Boolean(a.is_marked_for_review),
+        is_visited: Boolean(a.is_visited),
+      })),
+    };
+
+    const clearBackup = () => {
+      const key = getBackupKey();
+      if (key) {
+        try { localStorage.removeItem(key); } catch { /* ignore */ }
+      }
+    };
+
+    const maxAttempts = reason === 'time_up' ? 3 : 2;
+    let lastErr: any = null;
+    for (let attemptNo = 1; attemptNo <= maxAttempts; attemptNo++) {
+      try {
+        const response = await api.submitExamAttempt(targetAttemptId, submitPayload);
+        const unwrapped = response?.result || response;
+        if (user?.id) {
+          void syncStudentAttemptToFirestore({
+            id: targetAttemptId,
+            exam_id: exam.id,
+            student_id: user.id,
+            status: 'completed',
+            end_time: new Date().toISOString(),
+          });
+        }
+        clearBackup();
+        onExamSubmitted({
+          ...unwrapped,
+          attempt_id: unwrapped?.attempt_id || targetAttemptId,
+        });
+        return;
+      } catch (err: any) {
+        lastErr = err;
+        if (attemptNo < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 900 * attemptNo));
+        }
       }
     }
+
+    const msg = String(lastErr?.message || 'Network error');
+    setSubmitError(`Submission failed: ${msg}. Aapke answers locally safe hain — please Submit Test par dobara click karein.`);
+    isSubmittingRef.current = false;
+    setIsSubmitting(false);
   };
 
   const getQuestionPaletteStyle = (q: Question, idx: number) => {
@@ -638,7 +836,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center text-white p-4">
+      <div className="min-h-dvh bg-slate-900 flex flex-col items-center justify-center text-white p-4">
         <div className="w-14 h-14 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin mb-4" />
         <h2 className="text-lg font-bold">Initializing Secure CBT Terminal...</h2>
         <p className="text-xs text-slate-400 mt-1">Connecting to server database and loading question paper...</p>
@@ -651,7 +849,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
       initError.toLowerCase().includes('verification') || initError.toLowerCase().includes('gate');
 
     return (
-      <div className="min-h-screen bg-slate-100 flex flex-col items-center justify-center p-4">
+      <div className="min-h-dvh bg-slate-100 flex flex-col items-center justify-center p-4">
         {isGateVerificationError ? (
           <div className="bg-white p-8 rounded-3xl border border-amber-200 shadow-2xl max-w-lg w-full text-center space-y-5 animate-in fade-in">
             <div className="w-16 h-16 rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center mx-auto shadow-inner">
@@ -751,9 +949,9 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
     <div className="h-[100dvh] max-h-[100dvh] w-full overflow-hidden bg-slate-100 flex flex-col select-none text-slate-900 font-sans touch-manipulation">
       {/* 1. TOP PORTAL HEADER */}
       <header className="bg-[#070d1e] text-white border-b border-slate-800 shrink-0 z-30 shadow-sm">
-        <div className="px-2.5 sm:px-4 md:px-6 h-13 sm:h-14 flex items-center justify-between gap-1.5 sm:gap-3 overflow-hidden">
+        <div className="px-2.5 sm:px-4 md:px-6 h-14 flex items-center justify-between gap-1.5 sm:gap-3 overflow-hidden">
           <div className="flex items-center space-x-2 sm:space-x-3 min-w-0 flex-1">
-            <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-blue-600 text-white font-black flex items-center justify-center text-xs sm:text-sm shadow-xs shrink-0 tracking-wider border border-blue-400">
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-blue-600 text-white font-black flex items-center justify-center text-xs sm:text-sm shadow-xs shrink-0 tracking-wider border border-blue-400">
               BDC
             </div>
             <div className="min-w-0 flex-1">
@@ -763,13 +961,21 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
               >
                 {exam.name}
               </h1>
-              <div
-                className={`flex items-center space-x-1 text-[9px] sm:text-[10px] font-medium leading-none mt-0.5 ${
+              <button
+                type="button"
+                onClick={() => {
+                  if (saveStatus === 'error' && pendingRetryRef.current) {
+                    const p = pendingRetryRef.current;
+                    void saveAnswerToServer(p.qId, p.option, p.markedForReview, p.visited);
+                  }
+                }}
+                title={saveStatus === 'error' ? 'Click to retry syncing answer now' : 'Live sync status'}
+                className={`flex items-center space-x-1 text-[10px] font-medium leading-none mt-0.5 ${
                   saveStatus === 'error'
-                    ? 'text-rose-400'
+                    ? 'text-rose-400 cursor-pointer hover:underline'
                     : saveStatus === 'saving'
-                    ? 'text-amber-300'
-                    : 'text-emerald-400'
+                    ? 'text-amber-300 cursor-default'
+                    : 'text-emerald-400 cursor-default'
                 }`}
               >
                 <span
@@ -777,8 +983,8 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                     saveStatus === 'error'
                       ? 'bg-rose-400'
                       : saveStatus === 'saving'
-                      ? 'bg-amber-400 animate-ping'
-                      : 'bg-emerald-400 animate-pulse'
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-400'
                   }`}
                 />
                 <span>
@@ -788,7 +994,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                     ? 'Sync Retry'
                     : 'Saved Live'}
                 </span>
-              </div>
+              </button>
             </div>
           </div>
 
@@ -862,10 +1068,10 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                 isTimeCritical ? 'border-rose-500/80 bg-rose-950/60' : ''
               }`}
             >
-              <Clock className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 ${isTimeCritical ? 'text-rose-400 animate-pulse' : 'text-blue-400'}`} />
+              <Clock className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 ${isTimeCritical ? 'text-rose-400' : 'text-blue-400'}`} />
               <div className="leading-tight text-left">
                 <div className="text-[8px] uppercase tracking-wider text-slate-400 font-bold hidden sm:block">TIME LEFT</div>
-                <div className="font-mono text-white font-bold text-xs sm:text-sm tracking-wider">
+                <div className="font-mono text-white font-bold text-xs sm:text-sm tracking-wider tabular-nums">
                   {formatTime(remainingSeconds)}
                 </div>
               </div>
@@ -874,7 +1080,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
             <button
               type="button"
               onClick={() => setPaletteDrawerOpen(true)}
-              className="md:hidden flex items-center space-x-1 sm:space-x-1.5 px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40 text-xs font-bold transition active:bg-blue-600/40 cursor-pointer"
+              className="md:hidden min-h-[38px] flex items-center space-x-1 sm:space-x-1.5 px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40 text-xs font-bold transition active:bg-blue-600/40 cursor-pointer tabular-nums"
             >
               <LayoutGrid className="w-3.5 h-3.5 text-blue-400 shrink-0" />
               <span className="font-mono text-[11px] sm:text-xs">Q{currentIndex + 1}/{questions.length}</span>
@@ -895,19 +1101,15 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
               <button
                 type="button"
                 onClick={() => setSelectedSubjectId('all')}
-                className={`px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg text-xs font-bold transition shrink-0 whitespace-nowrap cursor-pointer shadow-2xs flex items-center space-x-1.5 ${
+                className={`min-h-[36px] px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg text-xs font-bold transition shrink-0 whitespace-nowrap cursor-pointer shadow-2xs flex items-center gap-1.5 ${
                   selectedSubjectId === 'all'
                     ? 'bg-blue-600 text-white shadow-xs'
                     : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50'
                 }`}
               >
                 <span>All Subjects</span>
-                <span
-                  className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
-                    selectedSubjectId === 'all' ? 'bg-blue-700 text-white' : 'bg-slate-100 text-slate-600'
-                  }`}
-                >
-                  {questions.length}
+                <span className={`text-[11px] font-mono tabular-nums ${selectedSubjectId === 'all' ? 'text-blue-100' : 'text-slate-500'}`}>
+                  ({questions.length})
                 </span>
               </button>
             )}
@@ -921,39 +1123,32 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                     setSelectedSubjectId(sec.id);
                     jumpToQuestion(sec.firstIndex);
                   }}
-                  className={`px-2.5 sm:px-4 py-1 sm:py-1.5 rounded-lg text-xs font-bold transition shrink-0 whitespace-nowrap cursor-pointer shadow-2xs flex items-center space-x-1.5 ${
+                  className={`min-h-[36px] px-2.5 sm:px-4 py-1 sm:py-1.5 rounded-lg text-xs font-bold transition shrink-0 whitespace-nowrap cursor-pointer shadow-2xs flex items-center gap-1.5 ${
                     isSelected
                       ? 'bg-blue-600 text-white shadow-xs'
                       : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <span>{sec.name}</span>
-                  <span
-                    className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
-                      isSelected ? 'bg-blue-700 text-white' : 'bg-slate-100 text-slate-600'
-                    }`}
-                  >
-                    {sec.count}
+                  <span className={`text-[11px] font-mono tabular-nums ${isSelected ? 'text-blue-100' : 'text-slate-500'}`}>
+                    ({sec.count})
                   </span>
                 </button>
               );
             })}
           </div>
 
-          <div className="flex items-center space-x-1.5 sm:space-x-2 text-xs font-medium text-slate-600 shrink-0">
-            <span className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-1.5 sm:px-2 py-0.5 rounded font-bold text-[10px] sm:text-xs">
-              +{currentQuestion?.marks || 1}
-            </span>
-            <span className="bg-rose-50 text-rose-700 border border-rose-200 px-1.5 sm:px-2 py-0.5 rounded font-bold text-[10px] sm:text-xs">
-              -{currentQuestion?.negative_marks ?? exam.negative_marks ?? 0.25}
-            </span>
+          <div className="flex items-center gap-2 text-xs font-mono font-bold shrink-0 tabular-nums">
+            <span className="text-emerald-700">+{currentQuestion?.marks || 1}</span>
+            <span className="text-slate-300">/</span>
+            <span className="text-rose-700">-{currentQuestion?.negative_marks ?? exam.negative_marks ?? 0.25}</span>
           </div>
         </div>
       )}
 
       {/* 3. MAIN BODY AREA */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden bg-white relative">
-        <main className="flex-1 min-w-0 flex flex-col h-full bg-white md:border-r border-slate-200 overflow-hidden">
+        <main className="flex-1 min-w-0 flex flex-col h-full bg-white md:border-r border-slate-200 overflow-hidden relative">
           {submitError && (
             <div className="mx-3.5 mt-3 p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center space-x-2">
@@ -979,7 +1174,9 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
           <div
             onTouchStart={handleTouchStart}
             onTouchEnd={handleTouchEnd}
-            className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-5 md:p-6 lg:p-7 w-full flex flex-col touch-pan-y overscroll-contain"
+            className={`flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-5 md:p-6 lg:p-7 w-full flex flex-col touch-pan-y overscroll-contain ${
+              calcOpen ? 'pb-28 sm:pb-24' : ''
+            }`}
           >
             <div>
               <div className="flex items-center justify-between pb-2.5 sm:pb-3 mb-3.5 sm:mb-5 border-b border-slate-200 gap-2">
@@ -993,18 +1190,43 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                 </div>
 
                 <div className="flex items-center space-x-2 sm:space-x-3 shrink-0">
-                  <div className="text-[10px] sm:text-[11px] text-slate-400 font-medium tracking-tight truncate max-w-[120px] sm:max-w-[200px]">
+                  <div className="text-[10px] sm:text-[11px] text-slate-400 font-medium tracking-tight truncate max-w-[100px] sm:max-w-[180px]">
                     Topic:{' '}
                     <span className="text-slate-600 font-semibold">
                       {currentQuestion?.topic_name || currentQuestion?.subject_name || 'General'}
                     </span>
                   </div>
 
-                  {currentQuestion?.image_url && (
+                  {calculatorAllowed && (
+                    <button
+                      type="button"
+                      onClick={handleToggleCalculator}
+                      className={`px-2.5 py-1 text-xs font-bold rounded-lg border transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-2xs ${
+                        calcOpen
+                          ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                          : calcDetection.isMathOrReasoning
+                          ? 'bg-blue-50 text-blue-700 border-blue-300 hover:bg-blue-100'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-800'
+                      }`}
+                      title={
+                        calcDetection.isMathOrReasoning
+                          ? `${calcDetection.category} Calculator (${calcOpen ? 'Hide' : 'Open'})`
+                          : `Calculator (${calcOpen ? 'Hide' : 'Open'})`
+                      }
+                    >
+                      <CalculatorIcon className="w-3.5 h-3.5 shrink-0" />
+                      <span className="sm:hidden">Calc</span>
+                      <span className="hidden sm:inline">
+                        Calculator{calcDetection.category ? ` · ${calcDetection.category}` : ''}
+                      </span>
+                    </button>
+                  )}
+
+                  {(currentQuestion?.image_url || (currentQuestion?.supporting_images && currentQuestion.supporting_images.length > 0)) && (
                     <button
                       type="button"
                       onClick={() => setQuestionViewMode((prev) => (prev === 'split' ? 'grid' : 'split'))}
-                      className="px-2.5 py-1 text-xs font-bold text-slate-700 hover:text-blue-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg transition cursor-pointer hidden md:flex items-center space-x-1.5 shadow-2xs"
+                      className="px-2.5 py-1 text-xs font-bold text-slate-700 hover:text-blue-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg transition cursor-pointer hidden md:flex items-center space-x-1.5 shadow-2xs whitespace-nowrap shrink-0"
                     >
                       <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />
                       <span>{questionViewMode === 'split' ? 'Side-by-Side Mode' : 'Full Width Mode'}</span>
@@ -1013,7 +1235,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                 </div>
               </div>
 
-              {currentQuestion?.image_url && questionViewMode === 'split' ? (
+              {(currentQuestion?.image_url || (currentQuestion?.supporting_images && currentQuestion.supporting_images.length > 0)) && questionViewMode === 'split' ? (
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-5 lg:gap-8 items-start mb-4 sm:mb-6">
                   <div className="md:col-span-7 space-y-3 sm:space-y-4 mb-4 md:mb-0">
                     <div className="text-sm sm:text-base md:text-[17px] font-semibold text-slate-900 leading-relaxed select-text">
@@ -1021,20 +1243,44 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                       {qText}
                     </div>
 
-                    <div
-                      onClick={() => setImagePreviewUrl(currentQuestion.image_url || null)}
-                      className="p-3 sm:p-4 bg-slate-50 border border-slate-200 hover:border-blue-500 rounded-2xl cursor-pointer hover:shadow-md transition w-full flex flex-col items-center justify-center group"
-                    >
-                      <SafeImage
-                        src={currentQuestion.image_url}
-                        alt="Question Diagram"
-                        className="rounded-xl max-h-52 sm:max-h-64 md:max-h-72 lg:max-h-[380px] w-auto max-w-full object-contain mx-auto shadow-2xs group-hover:scale-[1.01] transition-transform"
-                        fallbackLabel="Question diagram not loading from link"
-                      />
-                      <div className="mt-2.5 flex items-center justify-center gap-1.5 text-xs text-blue-700 font-bold bg-white border border-blue-200 px-3.5 py-1 rounded-full shadow-2xs">
-                        <Eye className="w-3.5 h-3.5" /> Tap to zoom diagram
+                    {currentQuestion?.image_url && (
+                      <div
+                        onClick={() => setImagePreviewUrl(currentQuestion.image_url || null)}
+                        className="p-3 sm:p-4 bg-slate-50 border border-slate-200 hover:border-blue-500 rounded-2xl cursor-pointer hover:shadow-md transition w-full flex flex-col items-center justify-center group"
+                      >
+                        <SafeImage
+                          src={currentQuestion.image_url}
+                          alt="Question Diagram"
+                          className="rounded-xl max-h-52 sm:max-h-64 md:max-h-72 lg:max-h-[380px] w-auto max-w-full object-contain mx-auto shadow-2xs group-hover:scale-[1.01] transition-transform"
+                          fallbackLabel="Question diagram not loading from link"
+                        />
+                        <div className="mt-2.5 flex items-center justify-center gap-1.5 text-xs text-blue-700 font-bold bg-white border border-blue-200 px-3.5 py-1 rounded-full shadow-2xs">
+                          <Eye className="w-3.5 h-3.5" /> Tap to zoom diagram
+                        </div>
                       </div>
-                    </div>
+                    )}
+
+                    {currentQuestion?.supporting_images && currentQuestion.supporting_images.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {currentQuestion.supporting_images.map((supUrl, sIdx) => (
+                          <div
+                            key={`${supUrl}-${sIdx}`}
+                            onClick={() => setImagePreviewUrl(supUrl)}
+                            className="p-2.5 bg-slate-50 border border-slate-200 hover:border-blue-500 rounded-xl cursor-pointer transition flex flex-col items-center justify-center"
+                          >
+                            <SafeImage
+                              src={supUrl}
+                              alt={`Supporting Figure ${sIdx + 1}`}
+                              className="rounded-lg max-h-44 w-auto max-w-full object-contain mx-auto"
+                              fallbackLabel={`Figure ${sIdx + 1} unavailable`}
+                            />
+                            <span className="mt-1.5 text-[11px] font-semibold text-blue-700 flex items-center gap-1">
+                              <Eye className="w-3 h-3" /> Figure {sIdx + 1} · Tap to zoom
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="md:col-span-5 space-y-2.5 sm:space-y-3">
@@ -1054,7 +1300,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                           key={letter}
                           type="button"
                           onClick={() => handleSelectOption(letter)}
-                          className={`w-full text-left flex items-start p-3 sm:p-3.5 rounded-xl border transition-all cursor-pointer min-h-[46px] active:scale-[0.99] ${
+                          className={`w-full text-left flex items-start p-3.5 rounded-xl border transition-all cursor-pointer min-h-[50px] active:scale-[0.99] ${
                             isSelected
                               ? 'border-blue-600 bg-blue-50/80 shadow-xs ring-2 ring-blue-500/40'
                               : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60 shadow-2xs'
@@ -1077,12 +1323,14 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                           </div>
 
                           <div className="flex-1 min-w-0">
-                            <div className={`text-sm select-text break-words ${isSelected ? 'text-slate-950 font-semibold' : 'text-slate-800'}`}>
-                              {optionText}
-                            </div>
+                            {optionText && (
+                              <div className={`text-sm select-text break-words ${isSelected ? 'text-slate-950 font-semibold' : 'text-slate-800'}`}>
+                                {optionText}
+                              </div>
+                            )}
                             {optImg && (
                               <div
-                                className="mt-2 inline-block"
+                                className={`${optionText ? 'mt-2 ' : ''}inline-block`}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setImagePreviewUrl(optImg);
@@ -1091,7 +1339,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                                 <SafeImage
                                   src={optImg}
                                   alt={`Option ${letter} Diagram`}
-                                  className="max-h-20 object-contain rounded-lg border border-slate-200 bg-white p-1"
+                                  className="max-h-24 object-contain rounded-lg border border-slate-200 bg-white p-1"
                                   fallbackLabel={`Option ${letter} image`}
                                 />
                               </div>
@@ -1137,6 +1385,28 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                     </div>
                   )}
 
+                  {currentQuestion?.supporting_images && currentQuestion.supporting_images.length > 0 && (
+                    <div className="w-full max-w-3xl mx-auto grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {currentQuestion.supporting_images.map((supUrl, sIdx) => (
+                        <div
+                          key={`${supUrl}-${sIdx}`}
+                          onClick={() => setImagePreviewUrl(supUrl)}
+                          className="p-3 bg-slate-50 border border-slate-200 hover:border-blue-500 rounded-xl cursor-pointer transition flex flex-col items-center justify-center"
+                        >
+                          <SafeImage
+                            src={supUrl}
+                            alt={`Supporting Figure ${sIdx + 1}`}
+                            className="rounded-lg max-h-48 w-auto max-w-full object-contain mx-auto"
+                            fallbackLabel={`Figure ${sIdx + 1} unavailable`}
+                          />
+                          <span className="mt-1.5 text-[11px] font-semibold text-blue-700 flex items-center gap-1">
+                            <Eye className="w-3 h-3" /> Figure {sIdx + 1} · Tap to zoom
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between border-b border-slate-200 pb-2 pt-1">
                     <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
                       Select Answer Choice:
@@ -1158,7 +1428,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                           key={letter}
                           type="button"
                           onClick={() => handleSelectOption(letter)}
-                          className={`w-full text-left flex items-start p-3.5 sm:p-4 rounded-xl border transition-all cursor-pointer min-h-[48px] active:scale-[0.99] ${
+                          className={`w-full text-left flex items-start p-3.5 sm:p-4 rounded-xl border transition-all cursor-pointer min-h-[50px] active:scale-[0.99] ${
                             isSelected
                               ? 'border-blue-600 bg-blue-50/80 shadow-xs ring-2 ring-blue-500/40'
                               : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60 shadow-2xs'
@@ -1181,12 +1451,14 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                           </div>
 
                           <div className="flex-1 min-w-0">
-                            <div className={`text-sm sm:text-[15px] select-text break-words ${isSelected ? 'text-slate-950 font-semibold' : 'text-slate-800'}`}>
-                              {optionText}
-                            </div>
+                            {optionText && (
+                              <div className={`text-sm sm:text-[15px] select-text break-words ${isSelected ? 'text-slate-950 font-semibold' : 'text-slate-800'}`}>
+                                {optionText}
+                              </div>
+                            )}
                             {optImg && (
                               <div
-                                className="mt-2 inline-block"
+                                className={`${optionText ? 'mt-2 ' : ''}inline-block`}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setImagePreviewUrl(optImg);
@@ -1195,7 +1467,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                                 <SafeImage
                                   src={optImg}
                                   alt={`Option ${letter} Diagram`}
-                                  className="max-h-20 sm:max-h-24 object-contain rounded-lg border border-slate-200 bg-white p-1"
+                                  className="max-h-24 sm:max-h-28 object-contain rounded-lg border border-slate-200 bg-white p-1"
                                   fallbackLabel={`Option ${letter} image`}
                                 />
                                 <span className="block text-[10px] text-blue-600 font-semibold mt-0.5">
@@ -1221,13 +1493,13 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
           </div>
 
           {/* Mobile Toolbar */}
-          <div className="sm:hidden shrink-0 px-2 sm:px-2.5 py-2 bg-white border-t border-slate-200 z-20 space-y-1.5">
-            <div className="grid grid-cols-4 gap-1 sm:gap-1.5">
+          <div className="sm:hidden shrink-0 px-2.5 pt-2 pb-safe bg-white border-t border-slate-200 z-20 space-y-2">
+            <div className="grid grid-cols-4 gap-1.5">
               <button
                 type="button"
                 onClick={goToPrevQuestion}
                 disabled={currentIndex === 0}
-                className="min-h-[40px] border border-slate-300 text-slate-700 active:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none font-bold text-[11px] xs:text-xs px-1 py-2 rounded-lg transition flex items-center justify-center space-x-1 cursor-pointer"
+                className="min-h-[44px] min-w-0 border border-slate-300 text-slate-700 active:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none font-bold text-xs px-1.5 py-2 rounded-lg transition flex items-center justify-center gap-1 cursor-pointer"
               >
                 <ChevronLeft className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Prev</span>
@@ -1235,25 +1507,25 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
               <button
                 type="button"
                 onClick={handleClearResponse}
-                className="min-h-[40px] border border-slate-300 text-slate-700 active:bg-slate-100 font-bold text-[11px] xs:text-xs px-1 py-2 rounded-lg transition flex items-center justify-center space-x-1 cursor-pointer"
+                className="min-h-[44px] min-w-0 border border-slate-300 text-slate-700 active:bg-slate-100 font-bold text-xs px-1.5 py-2 rounded-lg transition flex items-center justify-center gap-1 cursor-pointer"
               >
-                <RotateCcw className="w-3 h-3 shrink-0" />
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Clear</span>
               </button>
               <button
                 type="button"
                 onClick={handleMarkForReviewAndNext}
-                className="min-h-[40px] border border-purple-300 text-purple-700 bg-purple-50/50 active:bg-purple-100 font-bold text-[11px] xs:text-xs px-1 py-2 rounded-lg transition flex items-center justify-center space-x-1 cursor-pointer truncate"
+                className="min-h-[44px] min-w-0 border border-purple-300 text-purple-700 bg-purple-50/50 active:bg-purple-100 font-bold text-xs px-1.5 py-2 rounded-lg transition flex items-center justify-center gap-1 cursor-pointer"
               >
-                <Bookmark className="w-3 h-3 shrink-0" />
+                <Bookmark className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Review</span>
               </button>
               <button
                 type="button"
                 onClick={() => setPaletteDrawerOpen(true)}
-                className="min-h-[40px] border border-blue-300 text-blue-700 bg-blue-50/50 active:bg-blue-100 font-bold text-[11px] xs:text-xs px-1 py-2 rounded-lg transition flex items-center justify-center space-x-1 cursor-pointer"
+                className="min-h-[44px] min-w-0 border border-blue-300 text-blue-700 bg-blue-50/50 active:bg-blue-100 font-bold text-xs px-1.5 py-2 rounded-lg transition flex items-center justify-center gap-1 cursor-pointer"
               >
-                <LayoutGrid className="w-3 h-3 shrink-0" />
+                <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Grid</span>
               </button>
             </div>
@@ -1265,18 +1537,18 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                   setSubmitReason('user');
                   setShowSubmitModal(true);
                 }}
-                className="bg-emerald-600 active:bg-emerald-700 text-white font-bold text-xs px-3.5 py-2.5 rounded-lg shadow-2xs flex items-center justify-center space-x-1 shrink-0 cursor-pointer"
+                className="min-h-[46px] bg-emerald-600 active:bg-emerald-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-2xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap"
               >
-                <Send className="w-3.5 h-3.5" />
+                <Send className="w-3.5 h-3.5 shrink-0" />
                 <span>Submit</span>
               </button>
               <button
                 type="button"
                 onClick={handleSaveAndNext}
-                className="bg-blue-600 active:bg-blue-700 text-white font-bold text-xs sm:text-sm py-2.5 px-3 rounded-lg shadow-2xs flex-1 flex items-center justify-center space-x-1.5 cursor-pointer"
+                className="min-h-[46px] bg-blue-600 active:bg-blue-700 text-white font-bold text-xs sm:text-sm py-2.5 px-3 rounded-xl shadow-2xs flex-1 flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <span>Save & Next</span>
-                <ChevronRight className="w-4 h-4" />
+                <ChevronRight className="w-4 h-4 shrink-0" />
               </button>
             </div>
           </div>
@@ -1336,6 +1608,16 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
               </button>
             </div>
           </div>
+
+          {calculatorAllowed && (
+            <StudentCalculator
+              isOpen={calcOpen}
+              onClose={handleCloseCalculator}
+              isPinned={calcPinned}
+              onTogglePin={() => setCalcPinned((prev) => !prev)}
+              category={calcDetection.category}
+            />
+          )}
         </main>
 
         {/* RIGHT SIDEBAR: QUESTION PALETTE */}
@@ -1587,11 +1869,11 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                         jumpToQuestion(actualIdx);
                         setPaletteDrawerOpen(false);
                       }}
-                      className={`h-10 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center transition cursor-pointer relative shadow-2xs active:scale-[0.96] ${style}`}
+                      className={`h-11 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center transition cursor-pointer relative shadow-2xs active:scale-[0.96] tabular-nums ${style}`}
                     >
                       {actualIdx + 1}
                       {isCurrent && (
-                        <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-blue-600 rounded-full border-2 border-white animate-pulse" />
+                        <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-blue-600 rounded-full border-2 border-white" />
                       )}
                     </button>
                   );
@@ -1599,7 +1881,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
               </div>
             </div>
 
-            <div className="p-3.5 bg-white border-t border-slate-200 shrink-0">
+            <div className="p-3.5 pb-safe bg-white border-t border-slate-200 shrink-0">
               <button
                 type="button"
                 onClick={() => {
@@ -1637,7 +1919,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
             <button
               type="button"
               onClick={() => setShowSecurityWarning(false)}
-              className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition cursor-pointer"
+              className="w-full min-h-[44px] py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition cursor-pointer"
             >
               I Understand & Return to Exam
             </button>
@@ -1648,7 +1930,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
       {/* SUBMIT CONFIRMATION MODAL */}
       {showSubmitModal && submitReason === 'user' && (
         <div className="fixed inset-0 z-50 bg-slate-900/80 backdrop-blur-xs flex items-center justify-center p-3.5 sm:p-4 animate-in fade-in duration-150">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-4 sm:p-6 border border-slate-200 shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
+          <div className="bg-white rounded-2xl max-w-lg w-full max-h-[92dvh] overflow-y-auto p-4 sm:p-6 border border-slate-200 shadow-2xl animate-in zoom-in-95 duration-150">
             <div className="text-center mb-4 sm:mb-5">
               <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto mb-2">
                 <HelpCircle className="w-5 h-5 sm:w-6 sm:h-6" />
@@ -1663,7 +1945,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
               <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2.5 sm:mb-3">
                 Attempt Summary
               </h4>
-              <div className="grid grid-cols-2 gap-2 sm:gap-3 text-xs">
+              <div className="grid grid-cols-2 gap-2 sm:gap-3 text-xs tabular-nums">
                 <div className="bg-white p-2 sm:p-2.5 rounded-lg border border-slate-200 flex justify-between items-center">
                   <span className="text-slate-600">Total Questions:</span>
                   <strong className="text-slate-900 font-mono text-xs sm:text-sm">{stats.total}</strong>
@@ -1695,7 +1977,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => setShowSubmitModal(false)}
-                className="w-full sm:w-auto px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 text-xs font-bold hover:bg-slate-100 transition cursor-pointer text-center"
+                className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 text-xs font-bold hover:bg-slate-100 transition cursor-pointer text-center"
               >
                 Resume Exam
               </button>
@@ -1704,7 +1986,7 @@ export const CBTExamScreen: React.FC<CBTExamScreenProps> = ({
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => submitFinalExam('user')}
-                className="w-full sm:w-auto px-5 sm:px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-md hover:shadow-lg transition disabled:opacity-50 cursor-pointer flex items-center justify-center space-x-1.5 text-center"
+                className="w-full sm:w-auto min-h-[46px] px-5 sm:px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-md hover:shadow-lg transition disabled:opacity-50 cursor-pointer flex items-center justify-center space-x-1.5 text-center"
               >
                 <span>{isSubmitting ? 'Submitting & Grading on Server...' : 'Confirm & Final Submit'}</span>
               </button>

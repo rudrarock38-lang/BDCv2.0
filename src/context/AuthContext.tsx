@@ -12,12 +12,22 @@ import {
   checkFirebaseEmailVerificationStatus,
   formatFirebaseError
 } from '../lib/firebase';
-import { doc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { fetchFirestoreUserRollNumber } from '../lib/firestoreSync';
 
 export interface RegisterResult {
   email_verification_required?: boolean;
+  otp_required?: boolean;
   email?: string;
+  masked_email?: string;
   message?: string;
+  user?: User;
+}
+
+export interface QuickAccessResult {
+  pending_approval: boolean;
+  is_returning?: boolean;
+  message: string;
   user?: User;
 }
 
@@ -38,7 +48,19 @@ interface AuthContextType {
     mobile?: string;
     roll_number?: string;
     password: string;
+    googleToken?: string;
   }) => Promise<RegisterResult>;
+  quickAccessLogin: (payload: {
+    name: string;
+    mobile: string;
+    email: string;
+    target_exam: string;
+  }) => Promise<QuickAccessResult>;
+  quickLoginWithNameMobile: (payload: {
+    name: string;
+    mobile: string;
+  }) => Promise<QuickAccessResult>;
+  verifyRegistrationOtp: (email: string, otp: string) => Promise<User>;
   resendVerificationEmail: () => Promise<void>;
   checkEmailVerified: () => Promise<{ verified: boolean; user?: User }>;
   updateUserProfile: (updatedUser: User) => void;
@@ -247,11 +269,87 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
+  const syncAuthenticatedUserToFirestore = async (targetUser: User) => {
+    const fbUser = firebaseAuth.currentUser;
+    if (!fbUser) return;
+    const uid = fbUser.uid;
+    const userRef = doc(firestoreDb, 'users', uid);
+    try {
+      const existingSnap = await getDoc(userRef);
+      const now = new Date().toISOString();
+      if (!existingSnap.exists()) {
+        await setDoc(userRef, {
+          id: uid,
+          name: targetUser.name || fbUser.displayName || 'Candidate',
+          email: fbUser.email || targetUser.email,
+          mobile: targetUser.mobile || '',
+          roll_number: targetUser.roll_number || '',
+          role: targetUser.role === 'admin' ? 'admin' : 'student',
+          status: targetUser.status || 'active',
+          emailVerified: fbUser.emailVerified,
+          created_at: now,
+          updated_at: now,
+        });
+      } else if (targetUser.role === 'admin') {
+        await setDoc(
+          userRef,
+          {
+            id: uid,
+            name: targetUser.name || existingSnap.data()?.name || 'Admin',
+            email: fbUser.email || targetUser.email,
+            mobile: targetUser.mobile || existingSnap.data()?.mobile || '',
+            roll_number: targetUser.roll_number || existingSnap.data()?.roll_number || '',
+            role: 'admin',
+            status: targetUser.status || 'active',
+            emailVerified: fbUser.emailVerified,
+            updated_at: now,
+          },
+          { merge: true }
+        );
+      } else {
+        await setDoc(
+          userRef,
+          {
+            name: targetUser.name || existingSnap.data()?.name || 'Candidate',
+            mobile: targetUser.mobile || existingSnap.data()?.mobile || '',
+            emailVerified: fbUser.emailVerified,
+            updated_at: now,
+          },
+          { merge: true }
+        );
+      }
+    } catch (e) {
+      console.warn('[Firestore] Non-blocking user profile sync:', e);
+    }
+  };
+
   const login = async (identifier: string, pass: string, role?: string) => {
     const cleanId = identifier.trim();
     const targetPortal: 'student' | 'admin' = role === 'admin' ? 'admin' : 'student';
 
-    if (cleanId.includes('@')) {
+    try {
+      const data = await api.login(cleanId, pass, role);
+      if (targetPortal === 'admin' && data?.user?.role !== 'admin') {
+        throw new Error('Access denied: Administrator privileges required.');
+      }
+      persistSession(data.user, data.token, targetPortal);
+
+      if (
+        firebaseAuth.currentUser &&
+        (firebaseAuth.currentUser.uid === data.user.id ||
+          firebaseAuth.currentUser.email?.toLowerCase() === String(data.user.email || '').toLowerCase())
+      ) {
+        await syncAuthenticatedUserToFirestore(data.user);
+      }
+      return;
+    } catch (localErr: any) {
+      const msg = String(localErr?.message || '');
+      const isNoLocalAccount = msg.includes('No account found');
+      if (!isNoLocalAccount || !cleanId.includes('@')) {
+        throw localErr;
+      }
+
+      // Optional fallback only when an account exists exclusively in Firebase Email/Password
       try {
         const fbRes = await loginWithFirebaseEmail(cleanId, pass, role as 'admin' | 'student' | undefined);
         const syncRes = await api.firebaseSync({
@@ -270,42 +368,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
 
         persistSession(syncRes.user, syncRes.token, targetPortal);
-        return;
+        await syncAuthenticatedUserToFirestore(syncRes.user);
       } catch (fbErr: any) {
         if (fbErr?.status === 403 || String(fbErr?.message || '').includes('Administrator privileges')) {
           throw fbErr;
         }
-        console.warn('[Firebase Auth] Falling back to backend verification if roll/legacy account:', fbErr?.code || fbErr?.message);
-      }
-    }
-
-    const data = await api.login(cleanId, pass, role);
-    if (targetPortal === 'admin' && data?.user?.role !== 'admin') {
-      throw new Error('Access denied: Administrator privileges required.');
-    }
-    persistSession(data.user, data.token, targetPortal);
-
-    if (
-      firebaseAuth.currentUser &&
-      (firebaseAuth.currentUser.uid === data.user.id || firebaseAuth.currentUser.email === data.user.email)
-    ) {
-      try {
-        await setDoc(
-          doc(firestoreDb, 'users', firebaseAuth.currentUser.uid),
-          {
-            id: data.user.id,
-            name: data.user.name,
-            email: data.user.email,
-            mobile: data.user.mobile || '',
-            roll_number: data.user.roll_number || '',
-            role: data.user.role,
-            status: data.user.status || 'active',
-            updated_at: new Date().toISOString(),
-          },
-          { merge: true }
-        );
-      } catch (e) {
-        console.warn('[Firestore] Non-blocking client sync note:', e);
+        throw localErr;
       }
     }
   };
@@ -318,12 +386,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         throw new Error('Google account email could not be verified.');
       }
 
+      const fbUid = firebaseAuth.currentUser?.uid;
+      const savedRollNumber = fbUid ? await fetchFirestoreUserRollNumber(fbUid).catch(() => null) : null;
+
       const data = await api.googleLogin({
         email: googleResult.user.email,
         name: googleResult.user.name || undefined,
         idToken: googleResult.idToken,
         googleToken: googleResult.accessToken,
         forceRole,
+        roll_number: savedRollNumber || undefined,
       });
 
       if (targetPortal === 'admin' && data?.user?.role !== 'admin') {
@@ -336,27 +408,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         emailVerified: true,
       };
       persistSession(verifiedUser, data.token, targetPortal);
-
-      if (firebaseAuth.currentUser) {
-        try {
-          await setDoc(
-            doc(firestoreDb, 'users', firebaseAuth.currentUser.uid),
-            {
-              id: data.user.id,
-              name: data.user.name,
-              email: data.user.email,
-              role: data.user.role,
-              roll_number: data.user.roll_number,
-              status: data.user.status || 'active',
-              emailVerified: true,
-              updated_at: new Date().toISOString(),
-            },
-            { merge: true }
-          );
-        } catch {
-          // Non-blocking Firestore sync
-        }
-      }
+      await syncAuthenticatedUserToFirestore(verifiedUser);
 
       return verifiedUser;
     } catch (err: any) {
@@ -370,6 +422,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     mobile?: string;
     roll_number?: string;
     password: string;
+    googleToken?: string;
   }): Promise<RegisterResult> => {
     let otpRequired = true;
     try {
@@ -379,49 +432,107 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       otpRequired = true;
     }
 
-    try {
-      const fbRes = await registerWithFirebaseEmail({
-        email: payload.email,
-        password: payload.password,
+    if (otpRequired) {
+      const otpRes = await api.sendRegistrationOtp({
         name: payload.name,
-        role: 'student',
+        email: payload.email,
         mobile: payload.mobile,
-        roll_number: payload.roll_number,
-        sendVerification: otpRequired,
-      });
-
-      const syncRes = await api.firebaseSync({
-        uid: fbRes.profile.uid,
-        email: fbRes.profile.email,
-        name: fbRes.profile.name,
-        role: 'student',
-        mobile: fbRes.profile.mobile,
-        roll_number: fbRes.profile.roll_number,
-        email_verified: otpRequired ? fbRes.emailVerified : true,
-        idToken: fbRes.idToken,
         password: payload.password,
+        googleToken: payload.googleToken,
       });
-
-      const registeredUser: User = {
-        ...syncRes.user,
-        email_verified: otpRequired ? (fbRes.emailVerified ? 1 : 0) : 1,
-        emailVerified: otpRequired ? fbRes.emailVerified : true,
-      };
-
-      persistSession(registeredUser, syncRes.token, 'student');
-
       return {
-        email_verification_required: otpRequired && !fbRes.emailVerified,
-        email: fbRes.profile.email,
-        message:
-          otpRequired && !fbRes.emailVerified
-            ? 'Verification email sent. Please check your inbox and spam folder.'
-            : 'Candidate registered and activated successfully!',
-        user: registeredUser,
+        email_verification_required: true,
+        otp_required: true,
+        email: otpRes.email,
+        masked_email: otpRes.masked_email,
+        message: otpRes.message,
       };
-    } catch (fbErr: any) {
-      throw new Error(formatFirebaseError(fbErr));
     }
+
+    const directRes = await api.registerDirect({
+      name: payload.name,
+      email: payload.email,
+      mobile: payload.mobile,
+      password: payload.password,
+    });
+    const registeredUser: User = {
+      ...directRes.user,
+      email_verified: 1,
+      emailVerified: true,
+    };
+    persistSession(registeredUser, directRes.token, 'student');
+
+    return {
+      email_verification_required: false,
+      otp_required: false,
+      email: registeredUser.email,
+      message: directRes.message || 'Candidate registered and activated successfully!',
+      user: registeredUser,
+    };
+  };
+
+  const quickAccessLogin = async (payload: {
+    name: string;
+    mobile: string;
+    email: string;
+    target_exam: string;
+  }): Promise<QuickAccessResult> => {
+    const res = await api.quickAccessAuth(payload);
+    if (res.pending_approval || !res.token || !res.user) {
+      return {
+        pending_approval: true,
+        message: res.message || 'Your profile is awaiting approval.',
+        user: res.user,
+      };
+    }
+    const verifiedUser: User = {
+      ...res.user,
+      email_verified: 1,
+      emailVerified: true,
+    };
+    persistSession(verifiedUser, res.token, 'student');
+    return {
+      pending_approval: false,
+      is_returning: res.is_returning,
+      message: res.message || 'Signed in successfully!',
+      user: verifiedUser,
+    };
+  };
+
+  const quickLoginWithNameMobile = async (payload: {
+    name: string;
+    mobile: string;
+  }): Promise<QuickAccessResult> => {
+    const res = await api.quickLogin(payload);
+    if (res.pending_approval || !res.token || !res.user) {
+      return {
+        pending_approval: true,
+        message: res.message || 'Your profile is awaiting approval.',
+      };
+    }
+    const verifiedUser: User = {
+      ...res.user,
+      email_verified: 1,
+      emailVerified: true,
+    };
+    persistSession(verifiedUser, res.token, 'student');
+    return {
+      pending_approval: false,
+      is_returning: true,
+      message: res.message || 'Signed in successfully!',
+      user: verifiedUser,
+    };
+  };
+
+  const verifyRegistrationOtp = async (email: string, otp: string): Promise<User> => {
+    const res = await api.verifyRegistrationOtp({ email, otp });
+    const verifiedUser: User = {
+      ...res.user,
+      email_verified: 1,
+      emailVerified: true,
+    };
+    persistSession(verifiedUser, res.token, 'student');
+    return verifiedUser;
   };
 
   const resendVerificationEmail = async (): Promise<void> => {
@@ -519,6 +630,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         login,
         loginWithGoogle,
         register,
+        quickAccessLogin,
+        quickLoginWithNameMobile,
+        verifyRegistrationOtp,
         resendVerificationEmail,
         checkEmailVerified,
         updateUserProfile,

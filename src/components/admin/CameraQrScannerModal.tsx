@@ -154,7 +154,7 @@ export const CameraQrScannerModal: React.FC<CameraQrScannerModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
-      <div className="bg-slate-900 border border-slate-700 text-white rounded-2xl sm:rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 flex flex-col max-h-[94vh] overflow-y-auto">
+      <div className="bg-slate-900 border border-slate-700 text-white rounded-2xl sm:rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 flex flex-col max-h-[94dvh] overflow-y-auto pb-safe">
         <div className="p-3.5 sm:p-5 border-b border-slate-800 flex items-center justify-between gap-2">
           <div className="flex items-center space-x-3 min-w-0">
             <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-indigo-600 flex items-center justify-center text-white shadow-md shrink-0">
@@ -167,18 +167,19 @@ export const CameraQrScannerModal: React.FC<CameraQrScannerModalProps> = ({
                   {isScanning ? 'Live Camera' : 'Scanner'}
                 </span>
               </h3>
-              <p className="text-[11px] text-slate-400">
+              <p className="text-[11px] text-slate-400 truncate">
                 {examName ? `Scanning for: ${examName}` : 'Begusarai Digital Center Gate Desk'}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center space-x-1.5 shrink-0">
             <button
               type="button"
               onClick={() => setSoundEnabled(!soundEnabled)}
-              className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition cursor-pointer"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition cursor-pointer"
               title={soundEnabled ? 'Mute Beep' : 'Enable Beep'}
+              aria-label={soundEnabled ? 'Mute Beep' : 'Enable Beep'}
             >
               {soundEnabled ? <Volume2 className="w-4 h-4 text-emerald-400" /> : <VolumeX className="w-4 h-4" />}
             </button>
@@ -188,7 +189,8 @@ export const CameraQrScannerModal: React.FC<CameraQrScannerModalProps> = ({
                 stopScanner();
                 onClose();
               }}
-              className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition cursor-pointer"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition cursor-pointer"
+              aria-label="Close scanner"
             >
               <X className="w-5 h-5" />
             </button>
@@ -201,7 +203,7 @@ export const CameraQrScannerModal: React.FC<CameraQrScannerModalProps> = ({
             <div id="file-scanner-temp" className="hidden" />
 
             <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
-              <div className="w-44 h-44 xs:w-52 xs:h-52 sm:w-60 sm:h-60 border-2 border-dashed border-emerald-400/80 rounded-2xl relative animate-pulse">
+              <div className="w-44 h-44 sm:w-60 sm:h-60 border-2 border-dashed border-emerald-400/80 rounded-2xl relative">
                 <div className="absolute -top-1 -left-1 w-5 h-5 border-t-4 border-l-4 border-emerald-400 rounded-tl-md" />
                 <div className="absolute -top-1 -right-1 w-5 h-5 border-t-4 border-r-4 border-emerald-400 rounded-tr-md" />
                 <div className="absolute -bottom-1 -left-1 w-5 h-5 border-b-4 border-l-4 border-emerald-400 rounded-bl-md" />
@@ -210,18 +212,18 @@ export const CameraQrScannerModal: React.FC<CameraQrScannerModalProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 w-full text-xs">
+          <div className="grid grid-cols-2 sm:flex sm:items-center sm:justify-between gap-2 w-full text-xs">
             <button
               type="button"
               onClick={() => setCameraFacing((prev) => (prev === 'environment' ? 'user' : 'environment'))}
-              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl flex items-center space-x-1.5 transition cursor-pointer border border-slate-700"
+              className="min-h-[44px] px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl flex items-center justify-center space-x-1.5 transition cursor-pointer border border-slate-700 font-semibold"
             >
-              <FlipHorizontal className="w-3.5 h-3.5" />
-              <span>Flip Camera ({cameraFacing === 'environment' ? 'Back' : 'Front'})</span>
+              <FlipHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span>Flip ({cameraFacing === 'environment' ? 'Back' : 'Front'})</span>
             </button>
 
-            <label className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl flex items-center space-x-1.5 transition cursor-pointer border border-slate-700">
-              <Upload className="w-3.5 h-3.5" />
+            <label className="min-h-[44px] px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl flex items-center justify-center space-x-1.5 transition cursor-pointer border border-slate-700 font-semibold">
+              <Upload className="w-3.5 h-3.5 shrink-0" />
               <span>Upload QR Image</span>
               <input type="file" accept="image/*" onChange={handleFileUpload} className="hidden" />
             </label>

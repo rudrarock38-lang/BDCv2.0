@@ -5,8 +5,16 @@ import { DriveImageUploader } from '../common/DriveImageUploader';
 import { SafeImage } from '../common/SafeImage';
 import { ConfirmModal } from '../common/ConfirmModal';
 import { syncQuestionsAndExamToFirestore } from '../../lib/firestoreSync';
-import { connectGoogleDrive, hasGoogleDriveToken, subscribeGoogleAuth } from '../../lib/googleAuth';
-import { firebaseAuth } from '../../lib/firebase';
+import {
+  googleSignIn,
+  connectGoogleDrive,
+  switchGoogleDriveAccount,
+  hasGoogleDriveToken,
+  getGoogleDriveUserEmail,
+  subscribeGoogleAuth,
+} from '../../lib/googleAuth';
+import { onAuthStateChanged } from 'firebase/auth';
+import { firebaseAuth, formatFirebaseError } from '../../lib/firebase';
 import {
   Plus,
   Trash2,
@@ -32,7 +40,10 @@ import {
   X,
   CheckSquare,
   Send,
-  Sliders
+  Sliders,
+  HardDrive,
+  RefreshCw,
+  Calculator as CalculatorIcon,
 } from 'lucide-react';
 
 export interface ManualExamBuilderProps {
@@ -104,6 +115,9 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
   const [examMode, setExamMode] = useState(initialExam?.exam_mode || 'Full Test');
   const [negativeMarkingEnabled, setNegativeMarkingEnabled] = useState(
     initialExam ? (initialExam.negative_marks > 0) : true
+  );
+  const [calculatorEnabled, setCalculatorEnabled] = useState(
+    initialExam ? (initialExam.calculator_enabled !== 0 && initialExam.calculator_enabled !== false) : true
   );
   const [defaultMarks, setDefaultMarks] = useState('2.0');
   const [negativeMarksVal, setNegativeMarksVal] = useState(
@@ -207,7 +221,12 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
   const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null);
   const [driveConnected, setDriveConnected] = useState<boolean>(hasGoogleDriveToken());
+  const [driveEmail, setDriveEmail] = useState<string | null>(getGoogleDriveUserEmail());
+  const [firebaseVerified, setFirebaseVerified] = useState<boolean>(
+    Boolean(firebaseAuth.currentUser?.emailVerified)
+  );
   const [connectingGoogle, setConnectingGoogle] = useState(false);
+  const [switchingGmail, setSwitchingGmail] = useState(false);
   const [pendingFirebaseSync, setPendingFirebaseSync] = useState<{
     exam: any;
     questions: any[];
@@ -216,9 +235,17 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
 
   useEffect(() => {
     loadSubjectsAndTopics();
-    return subscribeGoogleAuth((connected) => {
+    const unsubDrive = subscribeGoogleAuth((connected, email) => {
       setDriveConnected(connected);
+      setDriveEmail(email);
     });
+    const unsubFb = onAuthStateChanged(firebaseAuth, (u) => {
+      setFirebaseVerified(Boolean(u?.emailVerified));
+    });
+    return () => {
+      unsubDrive();
+      unsubFb();
+    };
   }, []);
 
   const loadSubjectsAndTopics = async () => {
@@ -728,7 +755,8 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
           start_datetime: startDatetime,
           end_datetime: endDatetime,
           status: 'draft',
-          instructions
+          instructions,
+          calculator_enabled: calculatorEnabled ? 1 : 0,
         },
         questions: currentList.map((q) => ({ ...q, source_type: 'manual' })),
         publish_now: false
@@ -811,7 +839,8 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
           start_datetime: startDatetime,
           end_datetime: endDatetime,
           status: 'live',
-          instructions
+          instructions,
+          calculator_enabled: calculatorEnabled ? 1 : 0,
         },
         questions: currentList.map((q) => ({ ...q, source_type: 'manual' })),
         publish_now: true
@@ -868,7 +897,13 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
     setConnectingGoogle(true);
     setSaveErrorMsg(null);
     try {
-      await connectGoogleDrive();
+      if (!firebaseAuth.currentUser?.emailVerified) {
+        await googleSignIn({ includeWorkspaceScopes: true });
+        setFirebaseVerified(Boolean(firebaseAuth.currentUser?.emailVerified));
+      }
+      if (!hasGoogleDriveToken()) {
+        await connectGoogleDrive();
+      }
       if (pendingFirebaseSync) {
         const fbSync = await syncQuestionsAndExamToFirestore({
           exam: pendingFirebaseSync.exam,
@@ -887,9 +922,24 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
       }
       setSaveSuccessMsg('Google Drive & Firebase Admin connected! All new diagrams will upload to Google Drive and questions to Firebase.');
     } catch (err: any) {
-      setSaveErrorMsg(err?.message || 'Google connection failed. Please try again.');
+      setSaveErrorMsg(formatFirebaseError(err));
     } finally {
       setConnectingGoogle(false);
+    }
+  };
+
+  const handleSwitchDriveGmail = async () => {
+    setSwitchingGmail(true);
+    setSaveErrorMsg(null);
+    try {
+      const res = await switchGoogleDriveAccount();
+      setSaveSuccessMsg(
+        `Switched Diagram Drive account to ${res.email || 'selected Gmail'} (Exam & Subject folders auto-organized).`
+      );
+    } catch (err: any) {
+      setSaveErrorMsg(formatFirebaseError(err));
+    } finally {
+      setSwitchingGmail(false);
     }
   };
 
@@ -930,30 +980,25 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
       <div className="bg-white w-full max-w-7xl h-[96vh] sm:h-[94vh] rounded-2xl shadow-2xl flex flex-col overflow-hidden border border-slate-200">
         
         {/* Top Header Bar */}
-        <div className="bg-slate-900 text-white px-3.5 sm:px-5 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 border-b border-slate-800 shrink-0">
+        <div className="bg-[#0F172A] text-white px-3.5 sm:px-5 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 border-b border-slate-800 shrink-0">
           <div className="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
-            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-indigo-600/30 border border-indigo-400/40 flex items-center justify-center text-indigo-400 font-black shrink-0">
-              <Sliders className="w-4 h-4 sm:w-5 sm:h-5 text-indigo-400" />
+            <div className="w-9 h-9 rounded-xl bg-blue-600/25 border border-blue-400/30 flex items-center justify-center text-blue-300 font-bold shrink-0">
+              <Sliders className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                <h2 className="font-bold text-sm sm:text-base text-white tracking-wide truncate">
-                  {initialExam ? 'Edit Exam & Question Builder' : 'Advanced Manual Exam Creation System'}
-                </h2>
-                <span className="text-[10px] uppercase font-black px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 shrink-0">
-                  Continuous Mode
-                </span>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 shrink-0">
-                  {examStatus === 'live' ? 'Published' : 'Draft Mode'}
-                </span>
-              </div>
-              <p className="text-[11px] sm:text-xs text-slate-400 font-medium truncate">
-                {examName || 'Untitled Exam'} • {questions.length} Questions Added •{' '}
-                {loadingData
+              <h2 className="font-display font-bold text-sm sm:text-base text-white tracking-tight truncate">
+                {initialExam ? 'Edit Exam & Question Builder' : 'Manual Exam Creation System'}
+              </h2>
+              <p className="text-[11px] sm:text-xs text-slate-400 font-medium truncate tabular-nums">
+                {examName || 'Untitled Exam'} · {questions.length} Qs ·{' '}
+                <span className={examStatus === 'live' ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
+                  {examStatus === 'live' ? 'Published' : 'Draft'}
+                </span>{' '}
+                · {loadingData
                   ? 'Loading...'
-                  : driveConnected && firebaseAuth.currentUser?.emailVerified
-                  ? 'Drive Images + Firebase Auto-Sync Active'
-                  : 'Click Connect Google for Drive + Firebase Sync'}
+                  : driveConnected && firebaseVerified
+                  ? 'Drive + Firebase Sync Active'
+                  : 'Connect Google for Sync'}
               </p>
             </div>
           </div>
@@ -962,48 +1007,62 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
             <div className="bg-slate-800 p-1 rounded-xl flex items-center space-x-1 border border-slate-700 text-xs overflow-x-auto scrollbar-none max-w-full flex-nowrap">
               <button
                 onClick={() => setActiveTab('details')}
-                className={`px-2.5 sm:px-3 py-1.5 rounded-lg font-bold transition flex items-center space-x-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`min-h-[38px] px-3 py-1.5 rounded-lg font-bold transition flex items-center space-x-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
                   activeTab === 'details'
-                    ? 'bg-indigo-600 text-white shadow-sm'
+                    ? 'bg-blue-600 text-white shadow-xs'
                     : 'text-slate-300 hover:text-white hover:bg-slate-700/50'
                 }`}
               >
-                <span>1. Exam Details</span>
+                <span>1. Details</span>
               </button>
               <button
                 onClick={() => setActiveTab('builder')}
-                className={`px-2.5 sm:px-3 py-1.5 rounded-lg font-bold transition flex items-center space-x-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`min-h-[38px] px-3 py-1.5 rounded-lg font-bold transition flex items-center space-x-1.5 cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
                   activeTab === 'builder'
-                    ? 'bg-indigo-600 text-white shadow-sm'
+                    ? 'bg-blue-600 text-white shadow-xs'
                     : 'text-slate-300 hover:text-white hover:bg-slate-700/50'
                 }`}
               >
-                <span>2. Question Builder</span>
-                <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-indigo-900 text-indigo-200">
-                  {questions.length}
-                </span>
+                <span>2. Builder ({questions.length})</span>
               </button>
               <button
                 onClick={() => setActiveTab('review')}
-                className={`px-2.5 sm:px-3 py-1.5 rounded-lg font-bold transition flex items-center space-x-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`min-h-[38px] px-3 py-1.5 rounded-lg font-bold transition flex items-center space-x-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
                   activeTab === 'review'
-                    ? 'bg-indigo-600 text-white shadow-sm'
+                    ? 'bg-blue-600 text-white shadow-xs'
                     : 'text-slate-300 hover:text-white hover:bg-slate-700/50'
                 }`}
               >
-                <span>3. Review & Finalize</span>
+                <span>3. Review</span>
               </button>
             </div>
 
-            <div className="flex items-center space-x-1.5 shrink-0">
-              {(!driveConnected || !firebaseAuth.currentUser?.emailVerified) && (
+            <div className="flex items-center space-x-1.5 shrink-0 ml-auto lg:ml-0">
+              {driveConnected ? (
+                <button
+                  type="button"
+                  onClick={handleSwitchDriveGmail}
+                  disabled={switchingGmail}
+                  className="min-h-[38px] bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 px-2.5 py-1.5 rounded-xl font-bold text-[11px] flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                  title={driveEmail ? `Diagrams saving to ${driveEmail} — Click to Switch Gmail` : 'Switch Drive Gmail'}
+                >
+                  <HardDrive className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="hidden xl:inline max-w-[140px] truncate">{driveEmail || 'Drive Active'}</span>
+                  <span className="inline-flex items-center space-x-1 text-indigo-300 border-l border-slate-700 pl-1.5">
+                    <RefreshCw className={`w-3 h-3 ${switchingGmail ? 'animate-spin' : ''}`} />
+                    <span>Switch Gmail</span>
+                  </span>
+                </button>
+              ) : null}
+
+              {(!driveConnected || !firebaseVerified) && (
                 <button
                   type="button"
                   onClick={handleConnectGoogleAndSync}
                   disabled={connectingGoogle}
-                  className="bg-white text-slate-800 hover:bg-slate-100 px-2.5 sm:px-3 py-1.5 rounded-xl font-bold text-xs flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                  className="min-h-[38px] bg-white text-slate-800 hover:bg-slate-100 px-3 py-1.5 rounded-xl font-bold text-xs flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
                 >
-                  <span>{connectingGoogle ? 'Connecting...' : 'Connect Google (Drive + Firebase)'}</span>
+                  <span>{connectingGoogle ? 'Connecting...' : 'Connect Google'}</span>
                 </button>
               )}
 
@@ -1012,16 +1071,16 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                   persistCurrentFormToQuestions();
                   setShowCbtHallPreview(true);
                 }}
-                className="bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-500/40 px-2.5 sm:px-3 py-1.5 rounded-xl font-bold text-xs flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                className="min-h-[38px] bg-slate-800 hover:bg-slate-700 text-blue-300 border border-slate-700 px-3 py-1.5 rounded-xl font-bold text-xs flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
                 title="Preview CBT Student Hall Interface"
               >
-                <Monitor className="w-3.5 h-3.5 text-indigo-400" />
-                <span>CBT Hall Preview</span>
+                <Monitor className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                <span>CBT Preview</span>
               </button>
 
               <button
                 onClick={onClose}
-                className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer shrink-0"
                 title="Close Builder"
               >
                 <X className="w-5 h-5" />
@@ -1086,10 +1145,10 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                   </div>
                   <button
                     onClick={() => setActiveTab('builder')}
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition shadow-sm cursor-pointer w-full sm:w-auto justify-center"
+                    className="min-h-[44px] bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition shadow-xs cursor-pointer whitespace-nowrap w-full sm:w-auto justify-center"
                   >
-                    <span>Proceed to Question Builder</span>
-                    <ArrowRight className="w-4 h-4" />
+                    <span>Proceed to Builder</span>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
                   </button>
                 </div>
 
@@ -1125,7 +1184,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                       value={examCode}
                       onChange={(e) => setExamCode(e.target.value)}
                       placeholder="SSC-CGL-MOCK-01"
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500 focus:outline-none uppercase"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-mono font-bold focus:ring-2 focus:ring-blue-500 focus:outline-none uppercase"
                     />
                   </div>
 
@@ -1136,7 +1195,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                     <select
                       value={examCategory}
                       onChange={(e) => setExamCategory(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none bg-white"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
                     >
                       <option value="SSC CGL">SSC CGL</option>
                       <option value="SSC CHSL">SSC CHSL</option>
@@ -1157,7 +1216,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                         value={customCategory}
                         onChange={(e) => setCustomCategory(e.target.value)}
                         placeholder="Enter custom category name"
-                        className="w-full mt-2 px-3 py-1.5 rounded-lg border border-slate-300 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                        className="w-full min-h-[44px] mt-2 px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none"
                       />
                     )}
                   </div>
@@ -1169,7 +1228,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                     <select
                       value={examType}
                       onChange={(e) => setExamType(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none bg-white"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
                     >
                       <option value="Mock Test">Mock Test</option>
                       <option value="PYQ">PYQ (Previous Year Questions)</option>
@@ -1189,9 +1248,9 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                         max="360"
                         value={durationMinutes}
                         onChange={(e) => setDurationMinutes(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold focus:ring-2 focus:ring-indigo-500 focus:outline-none pr-14"
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-bold focus:ring-2 focus:ring-blue-500 focus:outline-none pr-16 tabular-nums"
                       />
-                      <span className="absolute right-3 top-2 text-xs font-bold text-slate-400">
+                      <span className="absolute right-3 top-3 text-xs font-bold text-slate-400">
                         Minutes
                       </span>
                     </div>
@@ -1207,9 +1266,9 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                         step="0.5"
                         value={passingMarks}
                         onChange={(e) => setPassingMarks(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold focus:ring-2 focus:ring-indigo-500 focus:outline-none pr-10"
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-bold focus:ring-2 focus:ring-blue-500 focus:outline-none pr-10 tabular-nums"
                       />
-                      <span className="absolute right-3 top-2 text-xs font-bold text-slate-400">
+                      <span className="absolute right-3 top-3 text-xs font-bold text-slate-400">
                         %
                       </span>
                     </div>
@@ -1222,7 +1281,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                     <select
                       value={languageMode}
                       onChange={(e) => setLanguageMode(e.target.value as any)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none bg-white"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
                     >
                       <option value="bilingual">Bilingual (English & Hindi)</option>
                       <option value="hi">Hindi Only</option>
@@ -1237,7 +1296,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                     <select
                       value={difficultyLevel}
                       onChange={(e) => setDifficultyLevel(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none bg-white"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
                     >
                       <option value="Mixed">Mixed (Easy, Medium, Hard)</option>
                       <option value="Easy">Easy</option>
@@ -1253,7 +1312,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                     <select
                       value={examMode}
                       onChange={(e) => setExamMode(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none bg-white"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
                     >
                       <option value="Full Test">Full Comprehensive Test</option>
                       <option value="Subject-wise">Subject-wise Sectional</option>
@@ -1263,25 +1322,25 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
 
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Start Date & Time
+                      Start Date &amp; Time
                     </label>
                     <input
                       type="datetime-local"
                       value={startDatetime}
                       onChange={(e) => setStartDatetime(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     />
                   </div>
 
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1">
-                      End Date & Time
+                      End Date &amp; Time
                     </label>
                     <input
                       type="datetime-local"
                       value={endDatetime}
                       onChange={(e) => setEndDatetime(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     />
                   </div>
                 </div>
@@ -1365,6 +1424,22 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                       </div>
                     )}
                   </div>
+
+                  <div className="mt-3 pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center space-x-2 cursor-pointer text-xs font-bold text-slate-800">
+                      <input
+                        type="checkbox"
+                        checked={calculatorEnabled}
+                        onChange={(e) => setCalculatorEnabled(e.target.checked)}
+                        className="rounded text-blue-600 focus:ring-blue-500 w-4 h-4"
+                      />
+                      <CalculatorIcon className="w-4 h-4 text-blue-600" />
+                      <span>Allow Student Calculator (Math &amp; Reasoning Questions)</span>
+                    </label>
+                    <span className={`text-[11px] font-bold uppercase ${calculatorEnabled ? 'text-emerald-700' : 'text-rose-600'}`}>
+                      {calculatorEnabled ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-100">
@@ -1373,10 +1448,10 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                   </span>
                   <button
                     onClick={() => setActiveTab('builder')}
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center space-x-2 shadow-sm transition cursor-pointer w-full sm:w-auto"
+                    className="min-h-[44px] bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center space-x-2 shadow-sm transition cursor-pointer whitespace-nowrap w-full sm:w-auto"
                   >
-                    <span>Proceed to Continuous Question Builder</span>
-                    <ArrowRight className="w-4 h-4" />
+                    <span>Proceed to Continuous Builder</span>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
                   </button>
                 </div>
               </div>
@@ -1454,29 +1529,28 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
 
                           <div>
                             {q.status === 'completed' ? (
-                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 flex items-center space-x-0.5">
-                                <Check className="w-2.5 h-2.5" />
-                                <span>Complete</span>
+                              <span className="text-[10px] font-bold text-emerald-700">
+                                Complete
                               </span>
                             ) : q.status === 'missing_answer' ? (
-                              <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
+                              <span className="text-[10px] font-bold text-amber-700">
                                 No Ans
                               </span>
                             ) : (
-                              <span className="text-[10px] font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200">
-                                Incomplete
+                              <span className="text-[10px] font-bold text-rose-700">
+                                Draft
                               </span>
                             )}
                           </div>
                         </div>
 
                         <div className="flex items-center space-x-1.5 text-[10px] text-slate-500 mb-1">
-                          <span className="font-semibold text-indigo-700 bg-indigo-50/70 px-1.5 py-0.2 rounded border border-indigo-100 truncate max-w-[100px]">
+                          <span className="font-semibold text-blue-700 truncate max-w-[110px]">
                             {subName}
                           </span>
-                          <span>•</span>
+                          <span>·</span>
                           <span className="capitalize">{q.difficulty}</span>
-                          {q.image_url && <span>• Diagram</span>}
+                          {q.image_url && <span>· Diagram</span>}
                         </div>
 
                         <p className="text-[11px] text-slate-600 line-clamp-1 italic font-serif">
@@ -1599,7 +1673,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                             const firstTop = topics.find(t => t.subject_id === e.target.value);
                             setQTopicId(firstTop ? firstTop.id : '');
                           }}
-                          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none bg-white"
+                          className="w-full min-h-[42px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
                         >
                           {subjects.map(s => (
                             <option key={s.id} value={s.id}>{s.name}</option>
@@ -1615,7 +1689,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                           <button
                             type="button"
                             onClick={() => { setNewTopicError(null); setShowNewTopicModal(true); }}
-                            className="text-[10px] text-indigo-600 hover:underline font-bold cursor-pointer"
+                            className="text-[11px] text-blue-600 hover:underline font-bold cursor-pointer"
                           >
                             + New Topic
                           </button>
@@ -1623,7 +1697,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                         <select
                           value={qTopicId}
                           onChange={(e) => setQTopicId(e.target.value)}
-                          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none bg-white"
+                          className="w-full min-h-[42px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
                         >
                           <option value="">-- Select Topic --</option>
                           {filteredTopics.map(t => (
@@ -1641,7 +1715,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                           value={qSubtopic}
                           onChange={(e) => setQSubtopic(e.target.value)}
                           placeholder="e.g. Discount & Marked Price"
-                          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                          className="w-full min-h-[42px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-sm sm:text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
                         />
                       </div>
 
@@ -1652,7 +1726,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                         <select
                           value={qDifficulty}
                           onChange={(e) => setQDifficulty(e.target.value as any)}
-                          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none bg-white"
+                          className="w-full min-h-[42px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-sm sm:text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
                         >
                           <option value="easy">Easy</option>
                           <option value="medium">Medium</option>
@@ -1711,7 +1785,8 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                       label="Question Diagram / Image"
                       value={qImageUrl}
                       onChange={(url) => setQImageUrl(url)}
-                      helperText="Diagram will be saved directly into Google Drive 'Pariksha CBT Exam Images'."
+                      examName={examName.trim() || examCategory || undefined}
+                      subjectName={subjects.find((s) => s.id === qSubjectId)?.name}
                     />
                   </div>
 
@@ -1821,6 +1896,8 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                                 value={opt.img}
                                 onChange={(url) => opt.setImg(url)}
                                 compact={true}
+                                examName={examName.trim() || examCategory || undefined}
+                                subjectName={subjects.find((s) => s.id === qSubjectId)?.name}
                               />
                             )}
                           </div>
@@ -1831,7 +1908,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
 
                   {/* Solution & Detailed Explanation */}
                   <div className="bg-slate-50/80 p-4 rounded-xl border border-slate-200 space-y-3">
-                    <label className="block text-xs font-bold text-slate-800 flex items-center space-x-1.5">
+                    <label className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
                       <HelpCircle className="w-4 h-4 text-indigo-600" />
                       <span>Solution & Step-by-Step Explanation</span>
                     </label>
@@ -1913,67 +1990,67 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                 </div>
 
                 {/* BOTTOM FLOATING ACTION BAR */}
-                <div className="px-3.5 sm:px-6 py-2.5 sm:py-3 bg-slate-900 text-white border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <div className="px-3.5 sm:px-6 py-2.5 sm:py-3 bg-[#0F172A] text-white border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0 pb-safe">
                   <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                     <button
                       type="button"
                       disabled={currentQIndex === 0}
                       onClick={handlePreviousQuestion}
-                      className="px-2.5 sm:px-3 py-2 min-h-[38px] rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-30 text-white text-xs font-bold flex items-center space-x-1.5 transition border border-slate-700 cursor-pointer"
+                      className="px-3 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-30 text-white text-xs font-bold flex items-center space-x-1.5 transition border border-slate-700 cursor-pointer whitespace-nowrap"
                     >
-                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
                       <span>Previous</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={handleDuplicateQuestion}
-                      className="px-2.5 sm:px-3 py-2 min-h-[38px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-bold flex items-center space-x-1.5 transition border border-slate-700 cursor-pointer"
+                      className="px-3 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-bold flex items-center space-x-1.5 transition border border-slate-700 cursor-pointer whitespace-nowrap"
                       title="Duplicate Question"
                     >
-                      <Copy className="w-3.5 h-3.5" />
+                      <Copy className="w-3.5 h-3.5 shrink-0" />
                       <span>Duplicate</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={handleRequestDeleteQuestion}
-                      className="px-2.5 sm:px-3 py-2 min-h-[38px] rounded-xl bg-rose-950/60 hover:bg-rose-900 text-rose-300 text-xs font-bold flex items-center space-x-1.5 transition border border-rose-800/60 cursor-pointer"
+                      className="px-3 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl bg-rose-950/60 hover:bg-rose-900 text-rose-300 text-xs font-bold flex items-center space-x-1.5 transition border border-rose-800/60 cursor-pointer whitespace-nowrap"
                       title="Delete Question"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
                       <span>Delete</span>
                     </button>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 ml-auto">
                     <button
                       type="button"
                       onClick={handleSaveQuestion}
-                      className="px-3 sm:px-4 py-2 min-h-[38px] rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center space-x-1.5 transition border border-slate-600 shadow-xs cursor-pointer"
+                      className="px-3.5 sm:px-4 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center space-x-1.5 transition border border-slate-600 shadow-xs cursor-pointer whitespace-nowrap"
                     >
-                      <Save className="w-3.5 h-3.5 text-indigo-400" />
-                      <span>SAVE QUESTION</span>
+                      <Save className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                      <span>Save</span>
                     </button>
 
                     {currentQIndex < questions.length - 1 && (
                       <button
                         type="button"
                         onClick={handleNextQuestion}
-                        className="px-3 py-2 min-h-[38px] rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center space-x-1.5 transition border border-slate-700 cursor-pointer"
+                        className="px-3 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center space-x-1.5 transition border border-slate-700 cursor-pointer whitespace-nowrap"
                       >
                         <span>Next Q</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
+                        <ArrowRight className="w-3.5 h-3.5 shrink-0" />
                       </button>
                     )}
 
                     <button
                       type="button"
                       onClick={handleSaveAndAddNextQuestion}
-                      className="px-3.5 sm:px-5 py-2 sm:py-2.5 min-h-[38px] rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-black tracking-wide flex items-center space-x-1.5 sm:space-x-2 shadow-lg shadow-indigo-600/30 transition transform active:scale-95 cursor-pointer"
+                      className="px-4 sm:px-5 py-2 min-h-[44px] sm:min-h-[40px] rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center space-x-1.5 shadow-sm transition cursor-pointer whitespace-nowrap"
                     >
-                      <span>SAVE &amp; ADD NEXT QUESTION</span>
-                      <ArrowRight className="w-4 h-4" />
+                      <span>Save &amp; Add Next</span>
+                      <ArrowRight className="w-4 h-4 shrink-0" />
                     </button>
                   </div>
                 </div>
@@ -2008,22 +2085,22 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                         </button>
                       </div>
 
-                      <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-4 gap-3">
-                        <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
+                        <div className="p-3 bg-white rounded-xl border border-slate-200">
                           <span className="text-[11px] font-bold text-slate-500 block">Total Questions</span>
-                          <span className="text-xl font-black text-slate-800">{audit.total}</span>
+                          <span className="font-display text-xl font-extrabold text-slate-900">{audit.total}</span>
                         </div>
-                        <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200">
+                        <div className="p-3 bg-white rounded-xl border border-emerald-200">
                           <span className="text-[11px] font-bold text-emerald-700 block">Completed</span>
-                          <span className="text-xl font-black text-emerald-800">{audit.completedCount}</span>
+                          <span className="font-display text-xl font-extrabold text-emerald-700">{audit.completedCount}</span>
                         </div>
-                        <div className="p-3 bg-amber-50 rounded-xl border border-amber-200">
+                        <div className="p-3 bg-white rounded-xl border border-amber-200">
                           <span className="text-[11px] font-bold text-amber-700 block">Missing Answer</span>
-                          <span className="text-xl font-black text-amber-800">{audit.missingAnswerCount}</span>
+                          <span className="font-display text-xl font-extrabold text-amber-700">{audit.missingAnswerCount}</span>
                         </div>
-                        <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+                        <div className="p-3 bg-white rounded-xl border border-slate-200">
                           <span className="text-[11px] font-bold text-slate-500 block">Total Marks</span>
-                          <span className="text-xl font-black text-indigo-700">{audit.computedMarks}</span>
+                          <span className="font-display text-xl font-extrabold text-blue-700">{audit.computedMarks}</span>
                         </div>
                       </div>
 
@@ -2548,9 +2625,9 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                             setCbtReviewMarks(newReviews);
                             if (cbtPreviewQIndex < questions.length - 1) setCbtPreviewQIndex(cbtPreviewQIndex + 1);
                           }}
-                          className="px-4 py-2 rounded-xl bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 text-xs font-bold transition cursor-pointer"
+                          className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 text-xs font-bold transition cursor-pointer whitespace-nowrap"
                         >
-                          Mark for Review &amp; Next
+                          Mark Review &amp; Next
                         </button>
                         <button
                           type="button"
@@ -2559,18 +2636,18 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                             delete copy[cbtPreviewQIndex];
                             setCbtAnswers(copy);
                           }}
-                          className="px-3 py-2 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 text-xs font-bold transition cursor-pointer"
+                          className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-bold transition cursor-pointer whitespace-nowrap"
                         >
-                          Clear Response
+                          Clear
                         </button>
                       </div>
 
-                      <div className="flex items-center space-x-2">
+                      <div className="flex items-center space-x-2 ml-auto">
                         <button
                           type="button"
                           disabled={cbtPreviewQIndex === 0}
                           onClick={() => setCbtPreviewQIndex(cbtPreviewQIndex - 1)}
-                          className="px-4 py-2 rounded-xl bg-slate-200 text-slate-700 disabled:opacity-40 text-xs font-bold transition cursor-pointer"
+                          className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-200 text-slate-700 disabled:opacity-40 text-xs font-bold transition cursor-pointer whitespace-nowrap"
                         >
                           Previous
                         </button>
@@ -2581,7 +2658,7 @@ export const ManualExamBuilder: React.FC<ManualExamBuilderProps> = ({
                               setCbtPreviewQIndex(cbtPreviewQIndex + 1);
                             }
                           }}
-                          className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-sm cursor-pointer"
+                          className="min-h-[44px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-xs cursor-pointer whitespace-nowrap"
                         >
                           Save &amp; Next
                         </button>
